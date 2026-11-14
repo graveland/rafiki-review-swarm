@@ -1,0 +1,19 @@
+{
+  "name": "review-audit-ds:mapper",
+  "description": "whole-repo audit mapper seat on deepseek: carves a repo into review components from a file listing (review-swarm)",
+  "kind": "fundi",
+  "model": "openrouter/~deepseek/deepseek-flash-latest",
+  "tools": [
+    "read",
+    "glob",
+    "grep",
+    "ls"
+  ],
+  "skills": [],
+  "mcp_servers": [],
+  "context_files": false,
+  "append_system_prompt": "{{seat-common.md}}\n\n{{seat-mapper.md}}",
+  "max_cost": 1,
+  "max_depth": 0,
+  "max_children": 0
+}
