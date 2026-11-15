@@ -222,6 +222,14 @@ dropped, and the report shows refuted findings beside their refutation. Seats co
 from the `lite` section of the project's `pr.json`. `launch` grants
 `--max-children` of `--parallel` plus the panel size plus one unless you pass it.
 
+Every stage's per-child `--timeout` counts from the later of the child's spawn and
+the last moment it was parked on a rate limit. A claude seat whose turn dies of an
+Anthropic 429 is resumed by the daemon when the window resets (the child row
+carries `rafiki/rate-limit-resume-at` until then), so the stage waits for it,
+keeps its `--parallel` slot, and never stops it: stopping it would cancel the
+resume and record an empty answer. A seat the daemon gives up on (three resumes
+in a row with no success) loses the label and times out normally.
+
 ### A whole repository
 
 With `"freeze": false`, put the target checkout at the commit to review (clean),

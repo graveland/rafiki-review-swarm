@@ -103,12 +103,52 @@ def child_metrics(info, conv, prefill_paths):
     }
 
 
-def settled(rk, cid, timed_out=False):
+# The daemon stamps this label on a claude child whose turn died of an
+# Anthropic 429 and clears it once the scheduled auto-resume is delivered (or a
+# success cancels it, or the attempt cap abandons it). While it is set the
+# child is parked on a timer the daemon owns, not stuck: stopping it cancels
+# the resume, and a wall-clock timeout counted across a 5-hour window would.
+RATE_LIMIT_RESUME_LABEL = "rafiki/rate-limit-resume-at"
+
+
+def rate_limit_resume_at(info):
+    """The RFC3339 instant the daemon will resume a rate-limited child, or
+    None when no resume is owed."""
+    return (info.get("labels") or {}).get(RATE_LIMIT_RESUME_LABEL) or None
+
+
+def clock_expired(clock, timeout, now=None):
+    """Whether `timeout` seconds have passed on a child's clock: counted from
+    the later of its spawn and the last moment it was seen parked on a
+    rate-limit resume, so a resumed child gets a full timeout again."""
+    now = time.time() if now is None else now
+    return now - max(clock["spawned_at"], clock.get("parked_at") or 0) > timeout
+
+
+def settled(rk, cid, clock=None, timeout=None):
     """(info, conv) once cid has settled on an answer (idle with a final
-    answer, or exited), or once timed_out; else None. The answer check, not
-    idle alone, is the settle: a fundi child is idle between its spawn and its
-    prompt landing, and a re-attached --collect has no record of the send."""
+    answer, or exited), or once its clock has run past timeout; else None.
+    The answer check, not idle alone, is the settle: a fundi child is idle
+    between its spawn and its prompt landing, and a re-attached --collect has
+    no record of the send.
+
+    clock is the caller's per-child record holding spawned_at (a stage's
+    persisted child entry, so a re-attach keeps it); with no clock or no
+    timeout the child never times out. A child parked on a rate-limit
+    auto-resume never settles, idle or exited (the daemon relaunches an exited
+    one when the resume fires), and its clock restarts while it is parked."""
     info = rk.child_info(cid)
+    resume_at = rate_limit_resume_at(info)
+    if resume_at:
+        if clock is not None:
+            if not clock.get("parked"):
+                print(f"  {cid}: rate limited; the daemon resumes it at {resume_at}", flush=True)
+            clock["parked"] = True
+            clock["parked_at"] = time.time()
+        return None
+    if clock is not None:
+        clock["parked"] = False
+    timed_out = clock is not None and timeout is not None and clock_expired(clock, timeout)
     status = info.get("status")
     if status not in ("idle", "exited") and not timed_out:
         return None
@@ -129,19 +169,21 @@ def settled(rk, cid, timed_out=False):
 def wait_settled(rk, pending, *, timeout=900, poll=3.0):
     """pending: child ids. Returns {child_id: (info, conv)} once each child has
     settled; children still unsettled at the timeout come back with conv None
-    and info["status"] as last seen."""
+    and info["status"] as last seen. Each child has its own clock, so one
+    parked on a rate-limit resume waits for it rather than timing out."""
+    start = time.time()
+    clocks = {cid: {"spawned_at": start} for cid in pending}
     pending, done = list(pending), {}
-    deadline = time.time() + timeout
-    while pending and time.time() < deadline:
+    while pending:
         for cid in list(pending):
-            got = settled(rk, cid)
+            got = settled(rk, cid, clocks[cid])
+            if got is None and clock_expired(clocks[cid], timeout):
+                got = (rk.child_info(cid), None)
             if got is not None:
                 done[cid] = got
                 pending.remove(cid)
         if pending:
             time.sleep(poll)
-    for cid in pending:
-        done[cid] = (rk.child_info(cid), None)
     return done
 
 
@@ -775,7 +817,7 @@ def stage_find(rk, home, args):
                     pending[cid] = st["children"][cid]
             for cid in list(pending):
                 ch = pending[cid]
-                got = settled(rk, cid, timed_out=time.time() - ch["spawned_at"] > args.timeout)
+                got = settled(rk, cid, ch, args.timeout)
                 if got is None:
                     continue
                 collect(cid, *got)
@@ -1021,7 +1063,7 @@ def stage_verify(rk, home, args):
                 pending[cid] = st["children"][cid]
         for cid in list(pending):
             ch = pending[cid]
-            got = settled(rk, cid, timed_out=time.time() - ch["spawned_at"] > args.timeout)
+            got = settled(rk, cid, ch, args.timeout)
             if got is None:
                 continue
             collect(cid, *got)

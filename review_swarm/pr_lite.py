@@ -494,6 +494,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawne
     except Fail as e:
         friction(rdir, gather_seat, "spawn-error", str(e), "gather")
     gather_started = time.time()
+    gather_clock = {"spawned_at": gather_started}
     running, records = {}, {}
     for c in cells.values():
         if c["delivery"] != "independent":
@@ -513,7 +514,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawne
     def collect_ready():
         for cid in list(running):
             c = running[cid]
-            got = settled(rk, cid, timed_out=time.time() - c["spawned_at"] > timeout)
+            got = settled(rk, cid, c, timeout)
             if got is None:
                 continue
             records[c["key"]] = collect(rk, adir, rdir, tree, run["mode"], c, *got)
@@ -524,7 +525,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawne
     if gcid:
         while True:
             stop.check()
-            got = settled(rk, gcid, timed_out=time.time() - gather_started > GATHER_TIMEOUT)
+            got = settled(rk, gcid, gather_clock, GATHER_TIMEOUT)
             if got is not None:
                 break
             collect_ready()
@@ -601,7 +602,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawne
         for seat, w in warms.items():
             if w["state"] != "running":
                 continue
-            got = settled(rk, w["child_id"], timed_out=time.time() - w["spawned_at"] > timeout)
+            got = settled(rk, w["child_id"], w, timeout)
             if got is None:
                 continue
             info, conv = got
@@ -874,8 +875,9 @@ def consolidate(rk, rdir, run, vdir, tree, seat, specs, source, findings, usable
         return {}
     spawned["consolidate"] = cid
     started = time.time()
+    clock = {"spawned_at": started}
     while True:
-        got = settled(rk, cid, timed_out=time.time() - started > timeout)
+        got = settled(rk, cid, clock, timeout)
         if got is not None:
             break
         time.sleep(POLL)

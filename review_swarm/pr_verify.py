@@ -778,7 +778,7 @@ def verify_run(rk, args, rdir, run, state) -> dict:
                     pending[cid] = st["children"][cid]
             for cid in list(pending):
                 ch = pending[cid]
-                got = settled(rk, cid, timed_out=time.time() - ch["spawned_at"] > timeout)
+                got = settled(rk, cid, ch, timeout)
                 if got is None:
                     continue
                 collect(cid, *got)

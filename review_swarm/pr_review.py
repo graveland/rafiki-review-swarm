@@ -521,7 +521,7 @@ def stage_review(rk, home, args):
                     pending[cid] = jobs[key]
             for cid in list(pending):
                 job = pending[cid]
-                got = settled(rk, cid, timed_out=time.time() - job["spawned_at"] > timeout)
+                got = settled(rk, cid, job, timeout)
                 if got is None:
                     continue
                 records[job["key"]] = collect_child(rk, adir, rdir, tree, mode, job, *got, files)
