@@ -2,7 +2,7 @@
   "name": "review-lite:consolidate",
   "description": "lite consolidator: annotates every pooled finding confirmed/refuted/uncertain, never drops one (review-swarm)",
   "kind": "fundi",
-  "model": "gpt/gpt-sol-latest",
+  "model": "gpt-largest",
   "tools": [
     "read",
     "glob",

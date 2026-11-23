@@ -2,7 +2,7 @@
   "name": "review-lite:gather",
   "description": "lite gather seat: reads the change and what decides it into its own transcript, which the panel forks; never reviews (review-swarm)",
   "kind": "fundi",
-  "model": "openrouter/~deepseek/deepseek-flash-latest",
+  "model": "gpt-largest",
   "tools": [
     "read",
     "glob",

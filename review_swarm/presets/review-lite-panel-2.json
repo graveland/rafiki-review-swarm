@@ -2,7 +2,7 @@
   "name": "review-lite:panel-2",
   "description": "lite panel seat 2: forks the gather pack, one cell per focus (review-swarm)",
   "kind": "fundi",
-  "model": "gpt/gpt-astra-latest",
+  "model": "gpt-largest",
   "tools": [
     "read",
     "glob",
