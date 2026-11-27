@@ -2,7 +2,7 @@
   "name": "review-lite:gather",
   "description": "lite gather seat: reads the change and what decides it into its own transcript, which the panel forks; never reviews (review-swarm)",
   "kind": "fundi",
-  "model": "gpt-largest",
+  "model": "gptapi/gpt-terra-latest",
   "tools": [
     "read",
     "glob",
