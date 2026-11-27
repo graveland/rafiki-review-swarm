@@ -37,7 +37,7 @@ from .common import (
     now_iso,
     render_prompt,
 )
-from .rafiki_io import final_answer
+from .rafiki_io import answer_with_json
 from .runs import next_attempt, run_cwd, with_tools
 from .stages import AT_CAP, child_metrics, model_labels, settled
 
@@ -296,7 +296,7 @@ def collect_child(rk, adir, rdir, tree, mode, job, info, conv, packet_files):
     m["wall_s"] = round(time.time() - job["spawned_at"], 1)
     m["delivery"] = job["delivery"]
     (cdir / "child.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n")
-    answer = final_answer(conv) if conv else None
+    answer = answer_with_json(conv) if conv else None
     (cdir / "raw.md").write_text(answer or "")
     rk.stop(job["child_id"])
 

@@ -19,7 +19,7 @@ from .common import (
     render_prompt,
     run,
 )
-from .rafiki_io import final_answer, prefill_read
+from .rafiki_io import answer_with_json, prefill_read
 from .runs import with_tools
 from .stages import wait_settled
 
@@ -485,7 +485,7 @@ def gather_context(rk, rdir, run, packet_files, instruction, seat):
     print(f"gather: {cid} ({delivery})")
     info, conv = wait_settled(rk, [cid], timeout=GATHER_TIMEOUT)[cid]
     rk.stop(cid)
-    answer = final_answer(conv) if conv else None
+    answer = answer_with_json(conv) if conv else None
     try:
         if answer is None:
             raise ValueError(f"no final answer (status {info.get('status')})")

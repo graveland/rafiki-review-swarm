@@ -40,7 +40,7 @@ from .pr_state import (
     save_state,
 )
 from .presets import live_seat, seat_kind
-from .rafiki_io import final_answer
+from .rafiki_io import answer_with_json
 from .runs import next_attempt, run_cwd, run_text, with_tools
 from .stages import AT_CAP, child_metrics, model_labels, settled
 
@@ -733,7 +733,7 @@ def verify_run(rk, args, rdir, run, state) -> dict:
         m["wall_s"] = round(time.time() - ch["spawned_at"], 1)
         m["delivery"] = ch.get("delivery")
         (jdir / "child.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n")
-        answer = final_answer(conv) if conv else None
+        answer = answer_with_json(conv) if conv else None
         (jdir / "raw.md").write_text(answer or "")
         rk.stop(cid)
         ch["collected"], job["done"] = True, True

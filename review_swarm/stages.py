@@ -18,7 +18,7 @@ from .common import (
     render_prompt,
 )
 from .presets import check_resumed, check_seats
-from .rafiki_io import final_answer
+from .rafiki_io import answer_with_json, final_answer
 from .runs import (
     audit_config,
     match_globs,
@@ -397,7 +397,7 @@ def collect_map(rk, rdir, adir, run, timeout):
         m = child_metrics(info, conv, set((adir / "prefill.txt").read_text().split()))
         m["wall_s"] = round(time.time() - children[cid]["spawned_at"], 1)
         (cdir / "child.json").write_text(json.dumps(m, indent=2) + "\n")
-        answer = final_answer(conv) if conv else None
+        answer = answer_with_json(conv) if conv else None
         (cdir / "raw.md").write_text(answer or "")
         rk.stop(cid)
         if answer is None:
@@ -711,7 +711,7 @@ def stage_find(rk, home, args):
         m = child_metrics(info, conv, set(cell["prefill"]))
         m["wall_s"] = round(time.time() - ch["spawned_at"], 1)
         (cdir / "child.json").write_text(json.dumps(m, indent=2) + "\n")
-        answer = final_answer(conv) if conv else None
+        answer = answer_with_json(conv) if conv else None
         (cdir / "raw.md").write_text(answer or "")
         rk.stop(cid)
         ch["collected"] = True
@@ -1028,7 +1028,7 @@ def stage_verify(rk, home, args):
         m = child_metrics(info, conv, set(verify_prefill(tree, f, context)))
         m["wall_s"] = round(time.time() - ch["spawned_at"], 1)
         (jdir / "child.json").write_text(json.dumps(m, indent=2) + "\n")
-        answer = final_answer(conv) if conv else None
+        answer = answer_with_json(conv) if conv else None
         (jdir / "raw.md").write_text(answer or "")
         rk.stop(cid)
         ch["collected"], job["done"] = True, True

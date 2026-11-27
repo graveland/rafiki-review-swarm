@@ -51,6 +51,46 @@ def final_answer(conv):
     return "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
 
 
+_JSON_FENCE = re.compile(r"```json\s*\n")
+
+
+def _text_of(turn):
+    content = turn.get("content") or []
+    if isinstance(content, str):
+        return content
+    return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text").strip()
+
+
+def _is_prompt(turn):
+    """A user turn carrying text: the spawn, fork or later prompt, as opposed
+    to a tool_result turn."""
+    return turn.get("role") == "user" and bool(_text_of(turn))
+
+
+def answer_with_json(conv):
+    """final_answer(), except that a closing message with no ```json fence at all
+    yields the latest earlier assistant text of the same run that has one. A
+    seat sometimes delivers its answer in the message that calls agent_result
+    and then closes with prose pointing back at it.
+
+    The fallback reads assistant text blocks only (never tool_use or tool_result
+    content) and stops at the latest user prompt, so history inherited by a fork
+    is out of reach. Whatever fenced text is found is returned as is, valid or
+    not: a malformed latest attempt must surface as a parse error."""
+    last = final_answer(conv)
+    if last is None or _JSON_FENCE.search(last):
+        return last
+    for turn in reversed((conv or {}).get("turns") or []):
+        if _is_prompt(turn):
+            break
+        if turn.get("role") != "assistant":
+            continue
+        text = _text_of(turn)
+        if _JSON_FENCE.search(text):
+            return text
+    return last
+
+
 class Rafiki:
     def __init__(self, client: Client):
         self.c = client
