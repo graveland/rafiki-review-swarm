@@ -401,6 +401,18 @@ def unverified_lenses(rdir, jobs, records):
                      f"no checklist answer for lens {lens}: the seat produced no answer")
 
 
+def full_verify_snapshot(rdir, state, project, mode):
+    """Validate full claim opt-in and its frozen snapshot before either stage spends."""
+    cfg = pr_gather.full_verify_config(project, mode)
+    # Gather also records the opt-in in the estimate, independently of the
+    # packet manifest. Check it even when the manifest cannot be inspected.
+    gather = state.get("gather")
+    estimate = gather.get("estimate") if isinstance(gather, dict) else None
+    if cfg is None and isinstance(estimate, dict) and "verify" in estimate:
+        raise Fail("gather recorded claim verification but full verify config is missing; gather a new run")
+    return cfg, pr_gather.frozen_verify_snapshot(rdir, cfg)
+
+
 @pr_state.friction_stage("review")
 def stage_review(rk, home, args):
     rdir, run = home.load_run(args.run)
@@ -442,8 +454,7 @@ def stage_review(rk, home, args):
             raise Fail(f"review child {j['key']!r} is taken; rename the seat")
         jobs[j["key"]] = j
     model = getattr(args, "model", None)
-    cfg = pr_gather.full_verify_config(prj, mode)
-    manifest = pr_gather.frozen_verify_snapshot(rdir, cfg)
+    cfg, manifest = full_verify_snapshot(rdir, pr_state.load_state(rdir), prj, mode)
     if cfg is not None:
         if model is not None:
             pr_gather.require_direct_model(model, "review model override")

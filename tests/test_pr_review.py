@@ -10,6 +10,7 @@ stands in for the daemon and replays scripted answers.
 
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -893,3 +894,39 @@ def test_review_requires_frozen_snapshot_only_for_opt_in(fake_rafiki, opted_in_r
     scripted(fake_rafiki, finder_=FINDER_EMPTY, panel_=PANEL_EMPTY_OK)
     pr_review.stage_review(fake_rafiki, home, args())
     assert len(fake_rafiki.seat_spawns) == 4
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "symlink", "corrupt", "nonobject", "missing", "unmarked"])
+def test_marked_review_refuses_dropped_config_before_spend(fake_rafiki, opted_in_review, monkeypatch, damage):
+    home, rdir = opted_in_review
+    config = rdir / "project/pr.json"
+    doc = json.loads(config.read_text())
+    doc.pop("verify")
+    config.write_text(json.dumps(doc))
+    state = rdir / "state.json"
+    # Detect presence, not truthiness or the shape of the recorded estimate.
+    marked = dict(json.loads(state.read_text()), gather={"estimate": {"verify": None}})
+    state.write_text(json.dumps(marked))
+    manifest = rdir / "packet/manifest.json"
+    if damage == "unreadable":
+        read_text = Path.read_text
+
+        def deny(path, *args, **kwargs):
+            if path == manifest:
+                raise PermissionError("denied by fixture")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", deny)
+    elif damage == "symlink":
+        moved = manifest.rename(rdir / "packet/moved-manifest.json")
+        manifest.symlink_to(moved)
+    elif damage == "missing":
+        manifest.unlink()
+    else:
+        manifest.write_text({"corrupt": "{", "nonobject": "[]", "unmarked": "{}"}[damage])
+    scripted(fake_rafiki, finder_=FINDER_EMPTY, panel_=PANEL_EMPTY_OK)
+    with pytest.raises(Fail, match="gather recorded claim verification.*config is missing"):
+        pr_review.stage_review(fake_rafiki, home, args())
+    assert fake_rafiki.seat_spawns == [] and not (rdir / "review").exists()
+    assert not (rdir / pr_review.CLAIM).exists()
+    assert json.loads(state.read_text()) == marked

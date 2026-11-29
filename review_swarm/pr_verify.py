@@ -729,14 +729,7 @@ def verify_run(rk, args, rdir, run, state) -> dict:
     prd = pr_review.read_json(rdir / "project" / "pr.json", "pr config")
     if not isinstance(prd, dict):
         raise Fail("pr.json: expected a configuration object")
-    cfg = pr_gather.full_verify_config(prd, run.get("mode"))
-    # Gather also records the opt-in in the estimate. Check that independent
-    # marker even when the packet manifest cannot be inspected.
-    gather = state.get("gather")
-    estimate = gather.get("estimate") if isinstance(gather, dict) else None
-    if cfg is None and isinstance(estimate, dict) and "verify" in estimate:
-        raise Fail("gather recorded claim verification but full verify config is missing; gather a new run")
-    manifest = pr_gather.frozen_verify_snapshot(rdir, cfg)
+    cfg, manifest = pr_review.full_verify_snapshot(rdir, state, prd, run.get("mode"))
     if cfg is not None:
         if getattr(args, "model", None):
             raise Fail("--model is not supported for claim verification; configure verifier presets instead")
@@ -1344,31 +1337,19 @@ class ClaimJobs:
             self.save()
 
 
-_SOURCE_METADATA = {
-    "raised_by", "source", "author", "seat", "preset", "model", "family", "provider",
-    "source_seat", "source_family", "requested_model", "actual_model", "child_id", "conversation_id",
-}
-
-
 def evidence_text(value):
-    """Render nested JSON without source metadata, leaving string content intact."""
-    def without_provenance(item):
-        if isinstance(item, dict):
-            return {k: without_provenance(v) for k, v in item.items() if k not in _SOURCE_METADATA}
-        if isinstance(item, list):
-            return [without_provenance(v) for v in item]
-        return item
-
+    """Render structured evidence losslessly, leaving strings intact."""
     if isinstance(value, str):
         return value
     if value is None:
         return ""
-    return json.dumps(without_provenance(value), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
 def anonymous_projection(rdir, tree, base):
-    # Strip identity metadata by field, not by matching names in evidence.
-    # Free text can still identify its author; it may also be a source quotation.
+    # Allowlist row-level fields to omit structured review provenance. Within
+    # evidence, keys like source and model can be substantive, so preserve them.
+    # Evidence may still identify its author, even inside a structured value.
     def location(value):
         if not value:
             return ""
