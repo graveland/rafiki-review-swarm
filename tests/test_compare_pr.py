@@ -609,13 +609,49 @@ def test_nearby_suggestions_do_not_override_exact_title_or_corrupt_reviewed_alig
     assert proposal["nearby"] == {"other": ["R000002"]}
     if issue:
         assert issue in proposal["alignment_issue"] and proposal["ambiguous"]
-        assert row["precision"] == 1 and row["recall"] is None
+        assert row["precision"] == (0 if bug == "other" else 1) and row["recall"] is None
         assert row["gold_matched"] == row["gold_detected"] == []
         assert row["classification"][0]["status"] == "ambiguous"
     else:
         assert proposal["bug"] == "exact" and not proposal["ambiguous"]
         assert row["precision"] == 1 and row["recall"] == 1
         assert [c["status"] for c in row["classification"]] == ["matched", "unaligned"]
+
+
+@pytest.mark.parametrize("bug, grade", [("neg", "real"), ("neg", "wrong"), ("bogus", "wrong")])
+def test_reviewed_conflict_with_exact_positive(tmp_path, bug, grade):
+    gold = [dict(gold_entry("neg", grade="wrong", titles=("Neg",)), case="N", expected_verdict="not-real"),
+            dict(gold_entry("pos", titles=("Pos",)), case="P", expected_verdict="introduced")]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id)
+    write_claim_attempt(rdir / "verify/01", [("introduced", "S2", [member("b.go", 9, "confirmed", "Pos")])])
+    args = SimpleNamespace(run=run_id, verify="01")
+    analysis.grade(home, args)
+    records = analysis.sheet_records(rdir)
+    claim = next(r for r in records if r["issue"] == "verify/01/C01")
+    claim.update(bug=bug, grade=grade, note="Reviewed mechanism and consequence.")
+    write_jsonl(rdir / "grades.jsonl", records)
+    analysis.grade(home, args)
+    assert claim in analysis.sheet_records(rdir)
+
+    row = one_row(home, run_id)
+    assert row["precision"] == row["precision_numerator"] == 0
+    assert row["precision_denominator"] == 1
+    assert row["recall"] is row["classification_accuracy"] is None
+    assert row["gold_matched"] == row["gold_detected"] == []
+    proposal = row["alignment_suggestions"]["C01"]
+    assert proposal["bug"] is None and proposal["reviewed_bug"] == bug
+    if bug == "neg":
+        assert proposal["ambiguous"] and not proposal["rejected"]
+        assert proposal["alignment_issue"] == "reviewed bug conflicts with an exact member identity"
+        assert [c["status"] for c in row["classification"]] == ["ambiguous", "ambiguous"]
+    else:
+        assert proposal["rejected"] and not proposal["ambiguous"]
+        assert "reviewed bug is not in the run's revision-matched gold" in proposal["alignment_issue"]
+        assert "alignment rejected by human grade" in proposal["alignment_issue"]
+        assert [c["status"] for c in row["classification"]] == ["unaligned", "unaligned"]
+    assert all(c["observed"] == [] for c in row["classification"])
 
 
 def test_legacy_negative_gold_does_not_shadow_a_positive_location_hit(tmp_path):
@@ -814,17 +850,20 @@ def test_reviewed_bug_resolves_shared_exact_identity_but_not_a_distinct_member(t
     row = one_row(home, run_id)
     assert row["introduced_without_grade_or_exact_gold"] == 0
     assert row["alignment_suggestions"]["C01"]["ambiguous"] == overmerge
-    assert row["precision"] == 1
+    assert row["precision"] == (0 if overmerge else 1)
     assert row["recall"] == (None if overmerge else 1)
     assert [c["status"] for c in row["classification"]] == (
         ["ambiguous", "ambiguous"] if overmerge else ["matched", "unaligned"])
 
 
 @pytest.mark.parametrize("has_clean_claim", [False, True])
-@pytest.mark.parametrize("beta_verdict", ["introduced", "not-real", "pre-existing"])
+@pytest.mark.parametrize("beta_verdict", ["introduced", "not-real", "pre-existing", "legacy-wrong", "legacy-nit"])
 def test_graded_overmerge_precision_depends_on_member_gold(tmp_path, has_clean_claim, beta_verdict):
     gold = [gold_entry(slug, titles=(slug,)) for slug in ("alpha", "beta", "clean")]
-    gold[1]["expected_verdict"] = beta_verdict
+    if beta_verdict.startswith("legacy-"):
+        gold[1]["grade"] = beta_verdict.removeprefix("legacy-")
+    else:
+        gold[1]["expected_verdict"] = beta_verdict
     home = make_home(tmp_path, gold)
     run_id = "20260101-000001"
     rdir = make_run(home, run_id)
@@ -851,6 +890,9 @@ def test_graded_overmerge_precision_depends_on_member_gold(tmp_path, has_clean_c
         rejected = grade == "wrong" and beta_verdict == "introduced"
         assert proposal["bug"] is None and proposal["ambiguous"] == (not rejected)
         assert proposal["rejected"] == rejected
+        assert row["classification"][1]["expected"] == (
+            None if beta_verdict.startswith("legacy-") else beta_verdict)
+        assert row["classification"][1]["status"] == ("unaligned" if rejected else "ambiguous")
 
 
 @pytest.mark.parametrize("value", ["Missing", "absent", True, None, 0])

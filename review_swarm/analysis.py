@@ -776,37 +776,44 @@ def propose_alignment(verdicts, raw, gold):
     return by_slug, out
 
 
-def resolve_alignment(proposal, record, expected_by_slug, positives, human_rejection):
+def resolve_alignment(proposal, record, expected_by_slug, positives, legacy_negatives, human_rejection):
     """Resolve strong evidence only. A human bug must name current-revision gold."""
     exact = proposal["exact"]
+    strong = set(exact)
     human = record.get("bug")
+    invalid_human = False
     slug = proposal["bug"]
     issue = None
     if human is not None and human != "":
         if not isinstance(human, str) or human not in expected_by_slug:
+            invalid_human = True
             issue = "reviewed bug is not in the run's revision-matched gold"
-        elif any(set(members) != set(exact.get(human, [])) for members in exact.values()):
-            # Disambiguation is safe only when every competing identity refers
-            # to the same members. Unequal member sets can signal an overmerge.
-            issue = "reviewed bug conflicts with an exact member identity"
         else:
-            slug = human
+            # A valid review is evidence even if it cannot resolve alignment.
+            strong.add(human)
+            if any(set(members) != set(exact.get(human, [])) for members in exact.values()):
+                # Same-member alternatives can be disambiguated; unequal sets
+                # can signal an overmerge.
+                issue = "reviewed bug conflicts with an exact member identity"
+            else:
+                slug = human
     elif len(exact) > 1:
         issue = "conflicting exact member identities"
     if slug and len(expected_by_slug[slug]) > 1:
         issue = issue or "conflicting expected verdicts for this bug"
-    strong = set(exact)
-    if slug:
-        strong.add(slug)
     # Reject positive alignments only. Keep negative observations (including
     # false introductions) and conflicts that cannot be resolved to a positive.
-    rejected = bool(human_rejection and ((not issue and slug in positives) or (strong and strong <= positives)))
+    rejected = bool(human_rejection and strong and strong <= positives)
     if rejected:
-        issue = f"alignment rejected by human {human_rejection}"
-    # Exact member hits can veto precision even if they do not resolve the
-    # claim to a single case. Nearby suggestions and invalid manual links cannot.
+        reason = f"alignment rejected by human {human_rejection}"
+        issue = f"{issue}; {reason}" if invalid_human else reason
+    # Exact or reviewed gold can veto precision without a resolved alignment.
+    # Legacy grades carry no classification label. If a human successfully
+    # disambiguates a shared identity, a legacy alternative is not a hit.
     nonpositive_gold = any(expected not in (None, "", "introduced")
                            for candidate in strong for expected in expected_by_slug[candidate])
+    legacy_hits = strong if issue else {slug}
+    nonpositive_gold |= bool(legacy_hits & legacy_negatives)
     return {**proposal, "bug": None if issue else slug,
             "reviewed_bug": human, "ambiguous": bool(issue) and not rejected,
             "rejected": rejected, "alignment_issue": issue}, nonpositive_gold
@@ -816,6 +823,8 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
     by_slug, proposals = propose_alignment(verdicts, raw, gold)
     expected_by_slug = {slug: {expected_verdict(e) for e in entries} for slug, entries in by_slug.items()}
     positives = {slug for slug, expected in expected_by_slug.items() if expected == {"introduced"}}
+    legacy_negatives = {slug for slug, entries in by_slug.items() if any(
+        "expected_verdict" not in e and e.get("grade") in ("wrong", "nit") for e in entries)}
     counts = dict.fromkeys((*pr_claims.VOTE_VERDICTS, "contested"), 0)
     matched, detected = set(), set()
     numerator = evidence = 0
@@ -835,7 +844,7 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
         elif record.get("expected_verdict") not in (None, "", "introduced"):
             human_rejection = "expected verdict"
         proposal, nonpositive_gold = resolve_alignment(
-            proposals[cid], record, expected_by_slug, positives, human_rejection)
+            proposals[cid], record, expected_by_slug, positives, legacy_negatives, human_rejection)
         proposals[cid] = proposal
         slug = proposal["bug"]
         if slug:
