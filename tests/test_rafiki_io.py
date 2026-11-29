@@ -138,6 +138,9 @@ def test_spawn_fork_can_return_child_before_session_lookup():
 @pytest.mark.parametrize("kind,model,override", [
     ("fundi", "anthropic/claude-opus-5-5", None),
     (None, "anthropic/claude-opus-5-5[prefer=vendor]", None),
+    ("fundi", "openrouter/anthropic/claude-opus-5-5", None),
+    (None, "openrouter/~anthropic/claude-sonnet-latest[sort=price]", None),
+    ("fundi", "gptapi/test", "openrouter/~anthropic/claude-sonnet-latest"),
     ("fundi", "gptapi/test", "anthropic/claude-opus-5-5"),
     ("fundi", "gptapi/test", "claude-opus-5-5"),
     ("claude", "anthropic/claude-opus-5-5", "gptapi/test"),
@@ -147,6 +150,21 @@ def test_spawn_seat_refuses_explicit_mismatches_without_a_spawn(kind, model, ove
     with pytest.raises(Fail, match="claude-kind seat"):
         rk.spawn_seat("fixture", preset="fixture", cwd=".", packet_files=[], instruction="Review",
                       labels={}, model=override)
+
+
+@pytest.mark.parametrize("model", [None, "legacy-alias", "openrouter/~deepseek/deepseek-flash-latest",
+                                   "openrouter/z-ai/glm-5.3-flash[exclude=anthropic]"])
+def test_spawn_seat_preserves_legacy_fundi_dispatch(model):
+    spawns = []
+
+    def spawn(**params):
+        spawns.append(params)
+        return "child"
+
+    rk = Rafiki(SimpleNamespace(spawn=spawn, get_preset=lambda _: {"model": model}))
+    assert rk.spawn_seat("fixture", preset="fixture", cwd=".", packet_files=[], instruction="Review",
+                         labels={}, lookup_session=False) == ("child", None, "prefill")
+    assert [params["kind"] for params in spawns] == ["fundi"]
 
 
 def test_fundi_only_spawn_paths_refuse_anthropic_and_claude_seats():

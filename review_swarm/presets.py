@@ -16,7 +16,9 @@ def require_model_kind(kind, model, what):
     if not isinstance(model, str):
         return
     route = model.split("[", 1)[0].lower()
-    if kind != "claude" and route.removeprefix("openrouter/").startswith(("anthropic/", "claude-")):
+    # Inspect routed vendor aliases for the kind check only, not route eligibility.
+    identity = route.removeprefix("openrouter/").removeprefix("~") if route.startswith("openrouter/") else route
+    if kind != "claude" and identity.startswith(("anthropic/", "claude-")):
         raise Fail(f"{what}: an Anthropic model requires a claude-kind seat, got {kind!r}")
     if kind == "claude" and route.startswith(("gpt/", "gptapi/")):
         raise Fail(f"{what}: a claude-kind seat cannot use a GPT model, got {model!r}")

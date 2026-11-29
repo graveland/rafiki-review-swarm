@@ -172,6 +172,8 @@ def test_sources_display_forks_once_and_keep_independent_and_checklist_presets()
 @pytest.mark.parametrize("kind,model,family", [
     ("fundi", "gpt/gpt-large[sort=price]", "openai"), ("fundi", "gptapi/latest", "openai"),
     ("claude", None, "anthropic"), (None, "anthropic/latest", "anthropic"),
+    # Read-only historical attribution, not an eligible spawn configuration.
+    ("fundi", "anthropic/latest[prefer=vendor]", "anthropic"),
     ("fundi", None, "unknown"), ("fundi", "gpt-largest", "unknown"),
     ("fundi", "model[prefer=anthropic/]", "unknown"),
 ])

@@ -840,7 +840,7 @@ def test_added_slot_and_quota_retry_oppose_first_actual_vote_with_crossing_disab
     project["panel"] = [*PANEL, "test:panel-3", "test:panel-4"]
     project["verifiers"] = dict(zip(project["panel"], pool, strict=True))
     disk(rdir / "project/pr.json", project)
-    fake.presets.update(dict(zip(pool, [OPENAI, OPENAI, OPENAI, ANTHROPIC, ANTHROPIC])))
+    fake.presets.update(dict(zip(pool, [OPENAI, OPENAI, ANTHROPIC, OPENAI, OPENAI])))
     freeze_full_snapshot(fake, rdir, run, project)
 
     def reply(key, kw):
@@ -851,15 +851,28 @@ def test_added_slot_and_quota_retry_oppose_first_actual_vote_with_crossing_disab
         return vote(severity="S1")
 
     respond(fake, monkeypatch, reply)
+    # Only the reported served model differs. The slot-01 preset is a valid GPT seat.
+    original_info = fake.child_info
+
+    def info(cid):
+        meta = original_info(cid)
+        if meta["labels"]["review/job"] == "vote-c01-slot-01-try-01":
+            return dict(meta, model=ANTHROPIC["model"])
+        return meta
+
+    monkeypatch.setattr(fake, "child_info", info)
     run_stage(fake, home)
     jobs = read(rdir / "verify/01/state.json")["jobs"]
-    assert jobs["vote-c01-slot-01-try-01"]["planned_family"] == "openai"
+    first = jobs["vote-c01-slot-01-try-01"]
+    assert (first["seat"], first["planned_family"], first["family"]) == (pool[0], "openai", "anthropic")
     assert jobs["vote-c01-slot-02-try-01"]["opposite_of"] is None
-    for n, seat in enumerate(pool[3:], 1):
+    for n, (seat, status) in enumerate(zip(pool[3:], ("unavailable", "answered"), strict=True), 1):
         added = jobs[f"vote-c01-slot-03-try-{n:02d}"]
-        assert (added["seat"], added["opposite_of"]) == (seat, "openai")
+        assert (added["seat"], added["opposite_of"], added["status"]) == (seat, "anthropic", status)
     rows, _ = pr_claims.load_claim_rows(rdir / "verify/01")
-    assert [v["seat"] for v in rows[0]["votes"]] == [pool[0], pool[1], pool[4]]
+    assert [(v["seat"], v["family"]) for v in rows[0]["votes"]] == [
+        (pool[0], "anthropic"), (pool[1], "openai"), (pool[4], "openai"),
+    ]
 
 
 @pytest.mark.parametrize("lookup_fails", [True, False], ids=["lookup-failure", "collect-timeout"])
