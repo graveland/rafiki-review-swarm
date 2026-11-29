@@ -130,13 +130,15 @@ refutations are included as raw findings.
 
 Lite uses `review-merge:merge`, `review-lite:verify-claude` and
 `review-lite:verify-gpt` in fresh children. Full claim verification shares the
-merge seat. Claim preflight checks the live presets for these seats when used:
-kind `fundi`, an explicit tools subset of `read`, `glob`, `grep`, and `ls`, an
+merge seat. Claim preflight requires the merge and GPT verifier seats to be
+`fundi`, with an explicit tools subset of `read`, `glob`, `grep`, and `ls`, an
 explicit MCP server subset of `codescan`, and `max_children: 0`.
-Once opted in, every lite seat, including the gatherer and panel, must use a
-direct GPT (`gpt/`, `gptapi/`) or Claude (`anthropic/`) route without a routing
-spec. Claude-kind seats
-require `anthropic/`. An active daemon quota parking label keeps a child in its
+The Claude verifier must be `claude` with an `anthropic/` model. Its read-only
+policy is prompt-only, like the full-tier Claude verifiers; it has the tools
+of its Claude login, not a per-tool allowlist.
+Claim mode requires direct GPT (`gpt/`, `gptapi/`) routes for `fundi` seats
+and `anthropic/` routes for `claude` seats, without routing specs. An active
+daemon quota parking label keeps a child in its
 slot; terminal provider unavailability can trigger a retry on another eligible
 seat. A weaker retry is marked as a family fallback.
 Same-family means actual source overlap, whether or not there was a retry.

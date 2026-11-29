@@ -17,7 +17,8 @@ MERGER = pr_verify.MERGER
 CLAUDE, GPT = pr_verify.LITE_VERIFIERS
 ANTHROPIC = {"kind": "claude", "model": "anthropic/claude-test", "version": 1}
 OPENAI = {"kind": "fundi", "model": "gptapi/gpt-test", "version": 1}
-SPECS = {MERGER: dict(OPENAI, tools=["read"], mcp_servers=[], max_children=0), CLAUDE: ANTHROPIC, GPT: OPENAI,
+SPECS = {MERGER: dict(OPENAI, tools=["read"], mcp_servers=[], max_children=0), CLAUDE: ANTHROPIC,
+         GPT: dict(OPENAI, tools=["read"], mcp_servers=[], max_children=0),
          **dict(zip(VERIFIERS.values(), (ANTHROPIC, OPENAI, OPENAI)))}
 
 
@@ -542,7 +543,7 @@ def test_full_verify_rejects_snapshot_drift_before_attempt(tmp_path, fake_rafiki
     assert not (rdir / pr_verify.CLAIM).exists()
 
 
-def test_second_baseline_retry_tracks_first_slots_new_family(tmp_path, fake_rafiki, monkeypatch):
+def test_second_baseline_retry_accounts_for_unknown_first_slot_provenance(tmp_path, fake_rafiki, monkeypatch):
     fake = fake_rafiki
     home, rdir, run, project = setup_case(tmp_path, fake, [cand("a", "issue")])
     pool = [f"test:verify-{i}" for i in range(6)]
@@ -550,7 +551,7 @@ def test_second_baseline_retry_tracks_first_slots_new_family(tmp_path, fake_rafi
     project["verifiers"] = dict(zip(project["panel"], pool))
     disk(rdir / "project/pr.json", project)
     fake.presets.update(dict(zip(pool, [ANTHROPIC, OPENAI, OPENAI, OPENAI,
-                                       {**ANTHROPIC, "kind": "fundi"}, ANTHROPIC])))
+                                       ANTHROPIC, ANTHROPIC])))
     freeze_full_snapshot(fake, rdir, run, project)
 
     def reply(k, _):
@@ -562,13 +563,13 @@ def test_second_baseline_retry_tracks_first_slots_new_family(tmp_path, fake_rafi
 
     respond(fake, monkeypatch, reply)
     child_info = fake.child_info
-    monkeypatch.setattr(fake, "child_info", lambda cid: dict(child_info(cid), model=OPENAI["model"])
+    monkeypatch.setattr(fake, "child_info", lambda cid: dict(child_info(cid), model="unknown-alias")
                         if cid == "c_2" else child_info(cid))
     run_stage(fake, home)
-    assert [s["preset"] for s in fake.seat_spawns] == [MERGER, pool[4], pool[5]]
+    assert [s["preset"] for s in fake.seat_spawns] == [MERGER, pool[4], pool[3]]
     [row], _ = pr_claims.load_claim_rows(rdir / "verify/01")
-    assert [v["family"] for v in row["votes"]] == ["openai", "anthropic"]
-    assert not row["family_fallback"]
+    assert [v["family"] for v in row["votes"]] == ["unknown", "openai"]
+    assert row["family_fallback"]
 
 
 def test_first_slot_retry_respects_answered_peer_and_exact_raiser(tmp_path, fake_rafiki, monkeypatch):
@@ -839,7 +840,7 @@ def test_added_slot_and_quota_retry_oppose_first_actual_vote_with_crossing_disab
     project["panel"] = [*PANEL, "test:panel-3", "test:panel-4"]
     project["verifiers"] = dict(zip(project["panel"], pool, strict=True))
     disk(rdir / "project/pr.json", project)
-    fake.presets.update(dict(zip(pool, [{**ANTHROPIC, "kind": "fundi"}, OPENAI, OPENAI, ANTHROPIC, ANTHROPIC])))
+    fake.presets.update(dict(zip(pool, [OPENAI, OPENAI, OPENAI, ANTHROPIC, ANTHROPIC])))
     freeze_full_snapshot(fake, rdir, run, project)
 
     def reply(key, kw):
@@ -850,12 +851,9 @@ def test_added_slot_and_quota_retry_oppose_first_actual_vote_with_crossing_disab
         return vote(severity="S1")
 
     respond(fake, monkeypatch, reply)
-    info = fake.child_info
-    monkeypatch.setattr(fake, "child_info", lambda cid: dict(info(cid), model=OPENAI["model"])
-                        if "slot-01" in fake._children[cid]["name"] else info(cid))
     run_stage(fake, home)
     jobs = read(rdir / "verify/01/state.json")["jobs"]
-    assert jobs["vote-c01-slot-01-try-01"]["planned_family"] == "anthropic"
+    assert jobs["vote-c01-slot-01-try-01"]["planned_family"] == "openai"
     assert jobs["vote-c01-slot-02-try-01"]["opposite_of"] is None
     for n, seat in enumerate(pool[3:], 1):
         added = jobs[f"vote-c01-slot-03-try-{n:02d}"]
@@ -943,3 +941,63 @@ def test_claim_driver_records_child_before_lookup_and_keeps_uncertain_id(
     assert (state_path.parent / "verdicts.jsonl").exists() is not failed
     assert sdk.vote_stops == 1
     assert sdk.live == ({cid} if stop_fails else set())
+
+
+def test_lite_claude_vote_parks_then_collects_plain_sdk_transcript(tmp_path, fake_rafiki, monkeypatch):
+    from review_swarm.presets import checkout_seats
+
+    _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [cand("a", "issue", raised_by=PANEL[0])])
+    spec = checkout_seats()[CLAUDE]
+    fake_rafiki.presets[CLAUDE] = spec
+    seats = pr_gather.seat_presets(fake_rafiki, project, claim_verify=True, selected=[MERGER, CLAUDE, GPT])
+    state_path = rdir / "verify/01/state.json"
+    vote_key = "vote-c01-slot-01-try-01"
+    events = []
+    stopped = []
+
+    def spawn(**kwargs):
+        key = kwargs["labels"]["review/job"]
+        events.append((key, "spawn"))
+        if key == vote_key:
+            assert kwargs["kind"] == "claude" and kwargs["preset"] == CLAUDE
+            assert kwargs["model"] is None and kwargs["prefill"] is None
+            assert not {"tools", "mcp_servers", "sandbox", "fork_from"} & kwargs.keys()
+            assert "Use only read and search. Never execute repository code" in kwargs["prompt"]
+        else:
+            assert key == "merge" and kwargs["kind"] == "fundi"
+        return key
+
+    def get(key):
+        parked = key == vote_key and (key, "get") not in events
+        events.append((key, "get"))
+        if parked:
+            entry = read(state_path)["children"][key]
+            assert entry["delivery"] == "read-list" and entry["conversation_id"] is None
+        return SimpleNamespace(child_id=key, session_id=f"session-{key}", status="exited" if parked else "idle",
+                               labels={RATE_LIMIT_RESUME_LABEL: "2026-12-01T01:00:00Z"} if parked else {},
+                               model="claude-opus-5-5" if key == vote_key else OPENAI["model"], cost_usd=None)
+
+    def export(key):
+        events.append((key, "export"))
+        result = vote() if key == vote_key else {"claims": [group(1, "R000001")]}
+        answer = "```json\n" + json.dumps(result) + "\n```"
+        content = answer if key == vote_key else [{"type": "text", "text": answer}]
+        return SimpleNamespace(conversation_id=f"session-{key}", turns=[SimpleNamespace(
+            role="assistant", content=json.dumps(content).encode(), input_tokens=123, output_tokens=42,
+            cache_read_tokens=0, served_provider="anthropic" if key == vote_key else "gptapi")])
+
+    def stop(key):
+        events.append((key, "stop"))
+        stopped.append(key)
+
+    sdk = SimpleNamespace(get_preset=fake_rafiki.get_preset, spawn=spawn, get=get, export=export, stop=stop)
+    monkeypatch.setattr(pr_verify.time, "sleep", lambda _: None)
+    vdir, stats = shared(Rafiki(sdk), rdir, run, project, specs=seats)
+    assert stats["introduced"] == 1 and stopped == ["merge", vote_key]
+    assert [event for key, event in events if key == vote_key] == ["spawn", "get", "get", "export", "stop"]
+    [row], _ = pr_claims.load_claim_rows(vdir)
+    assert row["votes"][0]["family"] == "anthropic"
+    entry = read(state_path)["children"][vote_key]
+    assert entry["collected"] and entry["conversation_id"] == f"session-{vote_key}"
+    metrics = read(vdir / vote_key / "child.json")
+    assert (metrics["kind"], metrics["input_tokens"], metrics["cost_usd"]) == ("claude", 123, None)

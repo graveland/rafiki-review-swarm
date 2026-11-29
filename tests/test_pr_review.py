@@ -784,7 +784,7 @@ def test_every_review_seat_is_told_the_project_s_tools_before_its_answer_contrac
 
 
 @pytest.fixture
-def opted_in_review(fake_rafiki, tmp_path):
+def opted_in_review(fake_rafiki, tmp_path, request):
     home, rdir = make_run(tmp_path)
     config = rdir / "project" / "pr.json"
     verifiers = {seat: f"review-pr:verify-{i}" for i, seat in enumerate(PANEL)}
@@ -793,10 +793,12 @@ def opted_in_review(fake_rafiki, tmp_path):
     run_file.write_text(json.dumps({**json.loads(run_file.read_text()), "base": "abc123"}))
     (rdir / "base_tree").mkdir()
     config.write_text(json.dumps(doc))
-    # These jobs all use the fundi runtime, which accepts a direct GPT override.
     fake_rafiki.presets = {
         seat: {"kind": "fundi", "model": "gptapi/gpt-sol-latest"} for seat in [*SEATS, pr_gather.MERGE_SEAT, *verifiers.values()]
     }
+    if getattr(request, "param", None) == "claude":
+        for seat in SEATS:
+            fake_rafiki.presets[seat].update(kind="claude", model="anthropic/claude-default")
     fake_rafiki.presets[pr_gather.MERGE_SEAT].update(tools=["read"], mcp_servers=[], max_children=0)
     seats = pr_gather.seat_presets(fake_rafiki, doc, claim_verify=True,
                                   selected=[*SEATS, pr_gather.MERGE_SEAT, *verifiers.values()])
@@ -827,6 +829,13 @@ def test_opted_in_review_refuses_live_route_drift_even_with_an_override(
     assert fake_rafiki.seat_spawns == []
 
 
+def test_opted_in_review_rejects_anthropic_override_on_fundi(fake_rafiki, opted_in_review):
+    home, rdir = opted_in_review
+    with pytest.raises(Fail, match="review model override.*requires a claude-kind seat"):
+        pr_review.stage_review(fake_rafiki, home, args(model="anthropic/claude-opus-5-5"))
+    assert not fake_rafiki.seat_spawns and not (rdir / "review").exists()
+
+
 def test_opted_in_review_keeps_the_actual_child_model_for_verification(
         fake_rafiki, opted_in_review, monkeypatch):
     home, rdir = opted_in_review
@@ -842,6 +851,7 @@ def test_opted_in_review_keeps_the_actual_child_model_for_verification(
     assert manifest["seats"]["review-pr:finder"]["model"] == "gptapi/gpt-sol-latest"
 
 
+@pytest.mark.parametrize("opted_in_review", ["claude"], indirect=True)
 @pytest.mark.parametrize("actual,family", [(None, "anthropic"), ("gptapi/gpt-contradicts", "unknown"),
                                            ("anthropic/claude-served", "anthropic"), ("alias", "unknown")])
 def test_recorded_override_corroborates_review_source_family(fake_rafiki, opted_in_review, monkeypatch, actual, family):

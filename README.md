@@ -52,11 +52,11 @@ pymodule_start                                                 in <home>/.venv (
   credentials in its own environment. It must be able to read your target
   checkouts and write your data dir; its `--root` is a working directory, not a
   sandbox.
-- **Models for the seats you use.** Opted-in PR reviews use direct GPT
-  (`gpt/` or `gptapi/`) and direct Claude (`anthropic/`) models. A claude-kind
-  seat runs Claude Code under the executor's Claude login (`CLAUDE_CONFIG_DIR`
-  in the executor's environment). Legacy and audit seats retain their own preset
-  requirements.
+- **Models for the seats you use.** Anthropic models run on `claude` seats,
+  never on `fundi` seats. Opted-in PR reviews require direct GPT (`gpt/` or
+  `gptapi/`) models for `fundi` and `anthropic/` models for `claude`. A
+  claude-kind seat runs Claude Code under the executor's Claude login
+  (`CLAUDE_CONFIG_DIR` in the executor's environment).
 - **`gh`**, authenticated, for PR, design and delta reviews (they read PR
   metadata).
 

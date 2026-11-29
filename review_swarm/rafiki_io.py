@@ -11,7 +11,7 @@ import re
 from rafiki import Client, ConnectError
 
 from .common import AtCap, Fail
-from .presets import seat_kind
+from .presets import require_model_kind, seat_kind
 
 _RANGE = re.compile(r"^(.*):(\d+)-(\d+)$")
 
@@ -46,6 +46,8 @@ def final_answer(conv):
     if not turns or turns[-1].get("role") != "assistant":
         return None
     blocks = turns[-1].get("content") or []
+    if isinstance(blocks, str):
+        return blocks.strip() or None
     if any(b.get("type") == "tool_use" for b in blocks):
         return None
     return "\n".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
@@ -107,6 +109,9 @@ class Rafiki:
         """Spawn a fundi child with a pre-fill; returns (child_id, conversation_id)."""
         if not preset and not model:
             raise Fail("spawn needs a preset or a model")
+        if preset and seat_kind(self, preset, model=model) != "fundi":
+            raise Fail(f"preset {preset}: pre-fill spawn requires a fundi seat")
+        require_model_kind("fundi", model, f"spawn {name}")
         try:
             cid = self.c.spawn(
                 name=name, kind="fundi", cwd=str(cwd), preset=preset, model=model, labels=labels,
@@ -128,7 +133,7 @@ class Rafiki:
         rides along with the spawn rather than a later send, so a child is never
         left idle between the two. Returns (child_id, session_id, delivery);
         lookup_session=False returns immediately with no session ID."""
-        kind = seat_kind(self, preset)
+        kind = seat_kind(self, preset, model=model)
         if kind == "claude":
             # claude-kind children cannot be pre-filled: the same packet goes in
             # as a read list, so the seat's instruction stays last.
@@ -165,6 +170,8 @@ class Rafiki:
         decides which seats are forks (only a fundi seat can be forked to, and
         the daemon refuses any other kind). Returns (child_id, session_id);
         lookup_session=False returns immediately with no session ID."""
+        if seat_kind(self, preset) != "fundi":
+            raise Fail(f"preset {preset}: fork requires a fundi seat")
         try:
             cid = self.c.spawn(name=name, kind="fundi", cwd=str(cwd), preset=preset, labels=labels,
                                prompt=prompt, fork_from={"child_id": source})

@@ -11,6 +11,17 @@ SEAT_FIELDS = ("name", "description", "kind", "provider", "model", "thinking", "
                "max_cost", "max_depth", "max_children")
 
 
+def require_model_kind(kind, model, what):
+    """Reject explicit model/runtime mismatches without requiring routes on legacy seats."""
+    if not isinstance(model, str):
+        return
+    route = model.split("[", 1)[0].lower()
+    if kind != "claude" and route.removeprefix("openrouter/").startswith(("anthropic/", "claude-")):
+        raise Fail(f"{what}: an Anthropic model requires a claude-kind seat, got {kind!r}")
+    if kind == "claude" and route.startswith(("gpt/", "gptapi/")):
+        raise Fail(f"{what}: a claude-kind seat cannot use a GPT model, got {model!r}")
+
+
 def resolved_preset(path):
     spec = json.loads(path.read_text())
     missing = []
@@ -28,6 +39,7 @@ def checkout_seats():
         spec, missing = resolved_preset(path)
         if missing:
             raise Fail(f"{path.name}: prompt files missing: {', '.join(missing)}")
+        require_model_kind(spec.get("kind") or "fundi", spec.get("model"), f"preset {spec['name']}")
         out[spec["name"]] = spec
     return out
 
@@ -56,7 +68,7 @@ def live_seat(rk, name):
         raise Fail(f"preset get {name}: {e}") from e
 
 
-def seat_kind(rk, preset):
+def seat_kind(rk, preset, *, model=None):
     """The kind a seat's preset runs as: "fundi" unless the preset says
     otherwise. The kind is seat policy, not a code choice: it decides whether
     the packet can be pre-filled or has to arrive as a read list."""
@@ -66,8 +78,11 @@ def seat_kind(rk, preset):
     # A live PresetRow carries the spec fields on itself; the test fake wraps
     # them under "spec", so accept either shape.
     spec = (live.get("spec") or live) if isinstance(live, dict) else live
-    kind = spec.get("kind") if isinstance(spec, dict) else getattr(spec, "kind", None)
-    return kind or "fundi"
+    get = spec.get if isinstance(spec, dict) else lambda key: getattr(spec, key, None)
+    kind = get("kind") or "fundi"
+    require_model_kind(kind, get("model"), f"preset {preset}")
+    require_model_kind(kind, model, f"model override for preset {preset}")
+    return kind
 
 
 def sync(rk):

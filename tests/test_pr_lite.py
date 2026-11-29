@@ -414,7 +414,8 @@ def claim_lite(lite, monkeypatch):
     rk.presets.update({LITE["gather"]: {"model": "gptapi/gather"},
                        LITE["panel"][1]: {"model": "gptapi/panel", "context_window": 200_000},
                        MERGER: {**READ_ONLY_GRANT, "model": "gptapi/merge", "context_window": 10_000},
-                       CLAUDE: {**READ_ONLY_GRANT, "model": "anthropic/claude-check"}, GPT: {**READ_ONLY_GRANT, "model": "gptapi/check"}})
+                       CLAUDE: {"kind": "claude", "model": "anthropic/claude-check"},
+                       GPT: {**READ_ONLY_GRANT, "model": "gptapi/check"}})
 
     def info(cid):
         meta = LiteFake.child_info(rk, cid)
@@ -689,6 +690,23 @@ def test_claim_lite_validates_before_gather(claim_lite, error):
     assert not lite.rk.events
 
 
+@pytest.mark.parametrize("seat,patch,match", [
+    (CLAUDE, {"kind": "fundi"}, "must be kind claude"),
+    (CLAUDE, {"model": "gptapi/check"}, "cannot use a GPT model"),
+    (CLAUDE, {"model": "claude-opus-5-5"}, "expected a direct"),
+    (GPT, {"kind": "claude", "model": "anthropic/check"}, "must be kind fundi"),
+    (GPT, {"model": "anthropic/check"}, "requires a claude-kind seat"),
+    (LITE["gather"], {"model": "anthropic/gather"}, "requires a claude-kind seat"),
+    (MERGER, {"mcp_servers": ["write-server"]}, "mcp_servers must be an explicit subset"),
+])
+def test_claim_lite_enforces_live_runtime_and_gpt_grants(claim_lite, seat, patch, match):
+    lite, _, _ = claim_lite
+    lite.rk.presets[seat].update(patch)
+    with pytest.raises(Fail, match=match):
+        run_stage(lite)
+    assert not lite.rk.events
+
+
 def test_design_keeps_legacy_consolidation_even_with_verify_blocks(lite, tmp_path):
     doc = tmp_path / "design.md"
     doc.write_text("# Design\nKeep a and b consistent.\n")
@@ -742,8 +760,8 @@ def test_head_only_claim_lite_without_consolidator_or_base(claim_lite, monkeypat
 ])
 def test_unsafe_reserved_verifier_blocks_lite_before_any_spend(claim_lite, key, value):
     lite, _, _ = claim_lite
-    lite.rk.presets[CLAUDE][key] = value
-    with pytest.raises(Fail, match=f"{CLAUDE}: " + (".*fundi" if key == "kind" else key)):
+    lite.rk.presets[GPT][key] = value
+    with pytest.raises(Fail, match=f"{GPT}: " + (".*fundi" if key == "kind" else key)):
         run_stage(lite)
     assert not lite.rk.events
     assert pr_state.load_state(lite.rdir)["status"] == "gathering"

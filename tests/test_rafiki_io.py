@@ -126,10 +126,34 @@ def test_spawn_fork_can_return_child_before_session_lookup():
         lookups.append(cid)
         return SimpleNamespace(session_id="fork-session")
 
-    rk = Rafiki(SimpleNamespace(spawn=spawn, get=get))
+    rk = Rafiki(SimpleNamespace(spawn=spawn, get=get, get_preset=lambda _: {"kind": "fundi"}))
     args = dict(preset="fixture", source="parent-child", cwd=".", prompt="Review", labels={})
     assert rk.spawn_fork("fixture", **args, lookup_session=False) == ("child", None)
     assert lookups == []
     assert rk.spawn_fork("fixture", **args) == ("child", "fork-session")
     assert lookups == ["child"]
     assert all(s["fork_from"] == {"child_id": "parent-child"} for s in spawns)
+
+
+@pytest.mark.parametrize("kind,model,override", [
+    ("fundi", "anthropic/claude-opus-5-5", None),
+    (None, "anthropic/claude-opus-5-5[prefer=vendor]", None),
+    ("fundi", "gptapi/test", "anthropic/claude-opus-5-5"),
+    ("fundi", "gptapi/test", "claude-opus-5-5"),
+    ("claude", "anthropic/claude-opus-5-5", "gptapi/test"),
+])
+def test_spawn_seat_refuses_explicit_mismatches_without_a_spawn(kind, model, override):
+    rk = Rafiki(SimpleNamespace(get_preset=lambda _: {"kind": kind, "model": model}))
+    with pytest.raises(Fail, match="claude-kind seat"):
+        rk.spawn_seat("fixture", preset="fixture", cwd=".", packet_files=[], instruction="Review",
+                      labels={}, model=override)
+
+
+def test_fundi_only_spawn_paths_refuse_anthropic_and_claude_seats():
+    rk = Rafiki(SimpleNamespace(get_preset=lambda _: {"kind": "claude", "model": "claude-opus-5-5"}))
+    with pytest.raises(Fail, match="Anthropic model requires a claude-kind seat"):
+        rk.spawn("fixture", cwd=".", prefill_lines=[], labels={}, model="anthropic/claude-opus-5-5")
+    with pytest.raises(Fail, match="pre-fill spawn requires a fundi seat"):
+        rk.spawn("fixture", cwd=".", prefill_lines=[], labels={}, preset="fixture")
+    with pytest.raises(Fail, match="fork requires a fundi seat"):
+        rk.spawn_fork("fixture", preset="fixture", source="parent-child", cwd=".", prompt="Review", labels={})

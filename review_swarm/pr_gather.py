@@ -30,7 +30,9 @@ GATHER_TIMEOUT = 1200       # one seat, one answer
 CONTEXT_BUDGET_TOKENS = 20_000   # what the gather seat may spend on context ranges
 CONTEXT_FRACTION = 0.6      # share of a seat's window the packet may take before it blocks
 MERGE_SEAT = "review-merge:merge"
-RESERVED_CLAIM_SEATS = frozenset((MERGE_SEAT, "review-lite:verify-claude", "review-lite:verify-gpt"))
+LITE_CLAUDE_SEAT = "review-lite:verify-claude"
+LITE_GPT_SEAT = "review-lite:verify-gpt"
+RESERVED_CLAIM_KINDS = {MERGE_SEAT: "fundi", LITE_GPT_SEAT: "fundi", LITE_CLAUDE_SEAT: "claude"}
 _CLAIM_SEAT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?")
 CLAIM = ".gather.lock"      # this stage's in-progress marker on disk
 
@@ -281,13 +283,22 @@ def require_direct_model(model, what, *, kind=None):
     if (not isinstance(model, str)
             or re.fullmatch(r"(?:gpt|gptapi|anthropic)/[a-zA-Z0-9][a-zA-Z0-9._-]*", model) is None):
         raise Fail(f"{what}: expected a direct gpt/, gptapi/, or anthropic/ model, got {model!r}")
-    if kind == "claude" and not model.startswith("anthropic/"):
-        raise Fail(f"{what}: a claude-kind seat requires a direct anthropic/ model, got {model!r}")
+    if kind is not None:
+        presets.require_model_kind(kind, model, what)
 
 
-def _validate_reserved_grant(name, get):
+def validate_claim_route(name, kind, model):
+    expected = RESERVED_CLAIM_KINDS.get(name)
+    if expected and kind != expected:
+        raise Fail(f"preset {name}: reserved claim seat must be kind {expected}")
+    if kind not in ("claude", "fundi"):
+        raise Fail(f"preset {name}: kind {kind!r} is not a review seat kind")
+    require_direct_model(model, f"preset {name}", kind=kind)
+
+
+def _validate_reserved_gpt_grant(name, get):
     if get("kind") != "fundi":
-        raise Fail(f"preset {name}: reserved claim seats must be fundi")
+        raise Fail(f"preset {name}: reserved GPT claim seat must explicitly set kind fundi")
     for field, allowed in (("tools", ("read", "glob", "grep", "ls")), ("mcp_servers", ("codescan",))):
         values = get(field)
         if not isinstance(values, (list, tuple)):
@@ -326,15 +337,15 @@ def seat_presets(rk, pjson, *, claim_verify=False, selected=None):
             "max_cost": get("max_cost"),
             "context_window": _field(spec, _WINDOW_KEYS),
         }
+        kind, model = out[name]["kind"], out[name]["model"]
         if claim_verify:
-            if name in RESERVED_CLAIM_SEATS:
-                _validate_reserved_grant(name, get)
-            kind, model = out[name]["kind"], out[name]["model"]
-            if kind not in ("claude", "fundi"):
-                raise Fail(f"preset {name}: kind {kind!r} is not a review seat kind")
-            require_direct_model(model, f"preset {name}", kind=kind)
+            validate_claim_route(name, kind, model)
+            if RESERVED_CLAIM_KINDS.get(name) == "fundi":
+                _validate_reserved_gpt_grant(name, get)
             if get("provider") not in (None, "", model.split("/", 1)[0]):
                 raise Fail(f"preset {name}: provider {get('provider')!r} does not match direct model {model!r}")
+        else:
+            presets.require_model_kind(kind, model, f"preset {name}")
     return out
 
 

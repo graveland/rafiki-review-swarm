@@ -1006,7 +1006,7 @@ def verify_run(rk, args, rdir, run, state) -> dict:
 
 
 MERGER = pr_gather.MERGE_SEAT
-LITE_VERIFIERS = ("review-lite:verify-claude", "review-lite:verify-gpt")
+LITE_VERIFIERS = (pr_gather.LITE_CLAUDE_SEAT, pr_gather.LITE_GPT_SEAT)
 _CLAIM_JSON_FENCE = re.compile(r"```json(?=\s*\n)", re.IGNORECASE)
 _AVAILABILITY = re.compile(
     r"\b(?:quota|rate[ -]limit(?:ed)?|429|529|overload(?:ed)?|provider (?:failure|error|unavailable)|"
@@ -1045,17 +1045,10 @@ def with_claim_context_windows(rk, specs):
 def check_claim_routes(seats, names):
     for name in names:
         spec = seats.get(name) or {}
-        kind, model = spec.get("kind"), spec.get("model")
-        if kind not in ("fundi", "claude") or not isinstance(model, str) or not model.strip():
-            raise Fail(f"preset {name}: verification requires an explicit model and a review seat kind")
-        if "openrouter" in model.lower() or "openrouter" in str(spec.get("provider") or "").lower():
-            raise Fail(f"preset {name}: unsafe verification route {model!r}; OpenRouter is not allowed")
-        route = model.split("[", 1)[0]
-        if not (route.startswith(("gpt/", "gptapi/", "anthropic/")) or
-                (kind == "claude" and route.startswith("claude-"))):
-            raise Fail(f"preset {name}: unsafe verification route {model!r}; use GPT or Anthropic directly")
-        if kind == "claude" and route.startswith(("gpt/", "gptapi/")):
-            raise Fail(f"preset {name}: a Claude seat cannot use a GPT verification route")
+        model = spec.get("model")
+        pr_gather.validate_claim_route(name, spec.get("kind"), model)
+        if spec.get("provider") not in (None, "", model.split("/", 1)[0]):
+            raise Fail(f"preset {name}: provider does not match direct model {model!r}")
 
 
 def frozen_root(rdir, run, name):

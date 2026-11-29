@@ -24,27 +24,32 @@ def test_seat_sets_no_field_its_kind_refuses(name, spec):
     forbidden = {"claude": CLAUDE_FORBIDDEN, "script": SCRIPT_FORBIDDEN}.get(kind, ())
     set_fields = [f for f in forbidden if f in spec and spec[f] not in (None, "")]
     assert not set_fields, f"{name} ({kind}) sets {set_fields}"
+    if (spec.get("model") or "").startswith("anthropic/"):
+        assert kind == "claude"
 
 
-@pytest.mark.parametrize("filename,name,model,prompt", [
-    ("review-merge.json", "review-merge:merge", "gptapi/gpt-terra-latest", "seat-claim-merge.md"),
-    ("review-lite-verify-gpt.json", "review-lite:verify-gpt", "gptapi/gpt-sol-latest",
+@pytest.mark.parametrize("filename,name,kind,model,prompt", [
+    ("review-merge.json", "review-merge:merge", "fundi", "gptapi/gpt-terra-latest", "seat-claim-merge.md"),
+    ("review-lite-verify-gpt.json", "review-lite:verify-gpt", "fundi", "gptapi/gpt-sol-latest",
      "seat-claim-verifier.md"),
-    ("review-lite-verify-claude.json", "review-lite:verify-claude", "anthropic/claude-opus-5-5",
+    ("review-lite-verify-claude.json", "review-lite:verify-claude", "claude", "anthropic/claude-opus-5-5",
      "seat-claim-verifier.md"),
 ])
-def test_claim_seat_is_read_only(filename, name, model, prompt):
+def test_claim_seat_policy_and_prompt(filename, name, kind, model, prompt):
     spec, missing = resolved_preset(PRESETS / filename)
     assert missing == []
     assert spec == checkout_seats()[name]
     assert spec["name"] == name
-    assert spec["kind"] == "fundi"
+    assert spec["kind"] == kind
     assert spec["model"] == model
     assert spec.get("provider") in (None, model.split("/", 1)[0])
-    assert spec["tools"] == ["read", "glob", "grep", "ls"]
-    assert spec["mcp_servers"] == ["codescan"]
-    assert spec["skills"] == []
-    assert spec["context_files"] is False
+    if kind == "fundi":
+        assert spec["tools"] == ["read", "glob", "grep", "ls"]
+        assert spec["mcp_servers"] == ["codescan"]
+        assert spec["skills"] == []
+        assert spec["context_files"] is False
+    else:
+        assert not set(CLAUDE_FORBIDDEN) & spec.keys()
     assert spec["max_cost"] == 5
     assert spec["max_depth"] == spec["max_children"] == 0
     assert spec["append_system_prompt"] == "\n\n".join(
