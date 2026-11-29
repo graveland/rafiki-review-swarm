@@ -139,11 +139,18 @@ Required slots that cannot be filled may leave the claim `unproven`.
 Checks are instructed to read frozen evidence and not execute code. This is not
 a filesystem sandbox or a guarantee that the evidence cannot reveal its author.
 
-`pr abort` refuses while lite holds its lock or has status `lite-running`.
-To stop a live lite run, use `review-swarm stop <run-id>` without `--stage` so
-it includes the verification workers. If finalization fails or stops after
-verification, the completed verify artifacts stay on disk, but `report` and
-`compare-pr` refuse to treat the incomplete lite run as done.
+`pr abort` refuses while `lite.lock` exists. The status `lite-running` alone
+is not a blocker: it can remain after the process and lock are gone. To stop
+workers on a live lite run, use `review-swarm stop <run-id>` without `--stage`
+so it includes the verification workers. If `lite.lock` remains, verify that
+its owner process is dead before removing the stale lock, then retry `pr abort`.
+Never remove the lock while its owner is live. Abort takes the same exclusive
+lock as lite and rechecks the run state before saving `aborted`.
+
+`grade`, `report` and `compare-pr` refuse incomplete lite runs, including runs
+aborted from `lite-running` or `lite-failed`, even if no verify attempt exists.
+Any verify artifacts stay on disk for inspection, but do not make the run
+eligible for grading, reporting or comparison.
 
 The report headline counts only `introduced` claims of verified S1 or S2.
 Raised severity is retained separately, and every raw occurrence (`R000001`,
