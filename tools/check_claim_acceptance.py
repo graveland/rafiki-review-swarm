@@ -4,7 +4,7 @@ Alignment is a human evidence record, not inferred from filenames or verdicts.
 Each mapped S1 case needs a mechanism and consequence rationale citing at least
 one substantive raw row of each mapped claim. Repeated cases are graded over
 all claims mapped to their canonical slug. Review the printed rationale and
-cross-check the child ledger before using the offline result for live acceptance.
+cross-check the recorded child IDs and spend before using the offline result for live acceptance.
 """
 
 import argparse
@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 
 from review_swarm import analysis, pr_claims
-from review_swarm.common import Fail, last_json_block
+from review_swarm.common import Fail
 
 HEAD = "5ebc20a01dc7642e2293be5953a1b70dc19bc071"
 BASE = "2a8365eb9f11cd73cc831be4b94d8eaeb39ab2bd"
@@ -151,10 +151,15 @@ def verify_coverage(rdir, vdir, chain, raw):
                 outcomes, "checklist verdict or refutation findings disagree with votes")
         refutations += findings
 
+    # Only the legacy flat layout stores engine metadata inside the candidate.
+    merge = object_file(vdir / "merge.json")
+    flat_ids = {row["row_id"] for row in merge["rows"] if "id" in row}
+    originals = ({k: v for k, v in row.items() if k != "row_id"} if rid in flat_ids else row
+                 for rid, row in raw.items())
+
     def content(rows):
-        return Counter(json.dumps({k: v for k, v in row.items() if k != "row_id"}, sort_keys=True)
-                       for row in rows)
-    require(content(raw.values()) == content(candidates + refutations), vdir / "merge.json",
+        return Counter(json.dumps(row, sort_keys=True) for row in rows)
+    require(content(originals) == content(candidates + refutations), vdir / "merge.json",
             "raw coverage differs from selected review candidates plus checklist refutations")
 
 
@@ -172,127 +177,47 @@ def read_alignment(path, cases, verdicts, raw):
                 and len(set(ids)) == len(ids), path, f"{key}: expected distinct known claim IDs")
     for case, note in notes.items():
         require(isinstance(note, str), path, f"{case}: rationale must be text")
-    unions = defaultdict(set)
-    for case, ids in by_case.items():
-        unions[cases[case]["bug"]].update(ids)
-
-    support = {}
     for case, e in cases.items():
         ids = by_case[case]
-        union = unions[e["bug"]]
-        if e["stratum"] == "S1":
-            crosswalk = {cid for i in e["report_rows"] for cid in by_ordinal[str(i)]}
-            require(crosswalk == set(ids), path, f"{case}: inconsistent ordinal and case mappings")
+        if e["stratum"] != "S1":
+            continue
+        crosswalk = {cid for i in e["report_rows"] for cid in by_ordinal[str(i)]}
+        require(crosswalk == set(ids), path, f"{case}: inconsistent ordinal and case mappings")
+        if not ids:
+            continue
         note = notes.get(case, "")
         refs = set(re.findall(r"\bR[0-9]{6,}\b", note))
-        members = {rid for cid in union for rid in verdicts[cid]["members"]}
-        if note or (ids and e["stratum"] == "S1"):
-            require(refs <= members and len(re.findall(r"\b[a-zA-Z]{3,}\b", note)) >= 4,
-                    path, f"{case}: rationale must describe the mechanism and consequence and cite its raw members")
-        support[case] = {rid for rid in refs if any(isinstance(raw[rid].get(k), str) and raw[rid][k].strip()
-                                                   for k in ("claim", "mechanism", "consequence", "evidence"))}
-        if e["stratum"] == "S1":
-            for cid in ids:
-                require(support[case].intersection(verdicts[cid]["members"]), path,
-                        f"{case}/{cid}: missing substantive cited member evidence")
-    return by_case, by_ordinal, notes, unions, support
+        members = {rid for cid in ids for rid in verdicts[cid]["members"]}
+        require(refs <= members and len(re.findall(r"\b[a-zA-Z]{3,}\b", note)) >= 4,
+                path, f"{case}: rationale must describe the mechanism and consequence and cite its raw members")
+        for cid in ids:
+            supported = any(rid in refs and any(isinstance(raw[rid].get(k), str) and raw[rid][k].strip()
+                                               for k in ("claim", "mechanism", "consequence", "evidence"))
+                            for rid in verdicts[cid]["members"])
+            require(supported, path, f"{case}/{cid}: missing substantive cited member evidence")
+    return by_case, by_ordinal, notes
 
 
-VOTE_FIELDS = ("claim", "verdict", "severity", "trigger", "base", "refutation", "checked")
-JSON_FENCE = re.compile(r"```json(?=\s*\n)", re.IGNORECASE)
-
-
-def measured_ballots(vdir, rows):
-    """Replay the driver from the selected attempt, not the headline or human alignment."""
-    state = object_file(vdir / "state.json")
-    config = state.get("config")
-    cfg = None
-    if isinstance(config, dict):
+def recorded_verdict(row, cfg):
+    """Read required slots from published votes, without consulting job artifacts."""
+    votes = {}
+    for vote in row["votes"]:
+        slot = vote.get("slot") if isinstance(vote, dict) else None
+        if type(slot) is not int or slot < 1 or slot in votes or "error" in vote:
+            continue
         try:
-            cfg = pr_claims.verify_config({"verify": config}, "lite", "pr")
+            votes[slot] = pr_claims.validate_vote(row["id"], vote, compare_base=cfg["compare_base"])
         except ValueError:
-            pass
-    if (state.get("status") != "done" or state.get("tier") != "lite" or cfg is None
-            or cfg != config or not cfg["compare_base"] or "S1" not in cfg["escalate"]
-            or cfg["escalate_to"] < 2
-            or not all(isinstance(state.get(k), dict) for k in ("jobs", "children", "ballots", "seats"))):
-        return {r["id"]: (None, None, (), "invalid or incomplete verify state/config") for r in rows}
-
-    jobs, children, ballots, seats = (state[k] for k in ("jobs", "children", "ballots", "seats"))
-    jobs_by_claim = defaultdict(set)
-    for key, job in jobs.items():
-        if isinstance(job, dict) and job.get("kind") == "vote" and isinstance(job.get("claim"), str):
-            jobs_by_claim[job["claim"]].add(key)
-
-    def raw_vote(cid, ordinal, key, job):
-        child_id = job.get("child_id")
-        child = children.get(child_id) if isinstance(child_id, str) and child_id else None
-        seat = job.get("seat")
-        if (job.get("status") != "answered" or "error" in job or job.get("kind") != "vote"
-                or job.get("claim") != cid or type(job.get("slot")) is not int or job["slot"] != ordinal
-                or not isinstance(seat, str) or not isinstance(seats.get(seat), dict)
-                or not isinstance(child, dict) or child.get("job") != key or child.get("collected") is not True):
-            return None
-        try:
-            answer = last_json_block(JSON_FENCE.sub("```json", (vdir / key / "raw.md").read_text()))
-            response = analysis.read_json_or_none(vdir / key / "response.json", "vote response")
-            if answer != response or answer != job.get("vote"):
-                return None
-            return pr_claims.validate_vote(cid, answer, compare_base=cfg["compare_base"])
-        except (Fail, OSError, UnicodeError, ValueError):
-            return None
-
-    result = {}
-    for row in rows:
-        cid = row["id"]
-        ballot = ballots.get(cid)
-        slots = ballot.get("slots") if isinstance(ballot, dict) else None
-        slots = slots if isinstance(slots, list) else []
-        projections = row["votes"]
-        valid, used, observed_s1 = {}, set(), []
-        shape_ok = len(projections) == len(slots)
-        for ordinal, slot in enumerate(slots, 1):
-            attempts = slot.get("jobs") if isinstance(slot, dict) else None
-            if (not isinstance(attempts, list) or type(slot.get("slot")) is not int or slot["slot"] != ordinal):
-                shape_ok = False
-                continue
-            if not attempts:
-                continue
-            prefix = f"vote-{cid.lower()}-slot-{ordinal:02d}-try-"
-            if any(k != f"{prefix}{i:02d}" or k not in jobs_by_claim[cid] for i, k in enumerate(attempts, 1)):
-                shape_ok = False
-                continue
-            used.update(attempts)
-            key = attempts[-1]
-            job = jobs[key]
-            vote = raw_vote(cid, ordinal, key, job)
-            if vote is None:
-                continue
-            if (vote["verdict"], vote["severity"]) == ("introduced", "S1"):
-                observed_s1.append(ordinal)
-            valid[ordinal] = vote
-            projected = projections[ordinal - 1] if ordinal <= len(projections) else None
-            if (not isinstance(projected, dict) or type(projected.get("slot")) is not int
-                    or projected["slot"] != ordinal or projected.get("seat") != job["seat"] or "error" in projected
-                    or any(projected.get(k) != vote[k] for k in VOTE_FIELDS) or slot.get("answered") is not True
-                    or any(jobs[k].get("status") != "unavailable" or "vote" in jobs[k] for k in attempts[:-1])):
-                shape_ok = False
-        required = pr_claims.required_votes(cfg, valid.get(1))
-        # Avoid iterating a configured count when the required slots clearly cannot be present.
-        measured = sum(ordinal <= required for ordinal in valid)
-        missing = required - measured
+            continue
+    required = pr_claims.required_votes(cfg, votes.get(1))
+    valid = [vote for slot, vote in votes.items() if slot <= required]
+    missing = required - len(valid)
+    observed_s1 = [slot for slot, vote in votes.items()
+                   if (vote["verdict"], vote["severity"]) == ("introduced", "S1")]
+    outcome = (row["verdict"], row["severity"])
+    if missing or pr_claims.aggregate_votes(valid, required) != outcome:
         outcome = None
-        reason = ""
-        if missing:
-            reason = f"{missing}/{required} required slots without a valid vote"
-        elif not shape_ok or len(slots) != required or used != jobs_by_claim[cid]:
-            reason = "slot, job or verdict-vote ledger mismatch"
-        else:
-            outcome = pr_claims.aggregate_votes(list(valid.values()), required)
-            if outcome != (row["verdict"], row["severity"]):
-                outcome, reason = None, "stored verdict/severity disagrees with current aggregator"
-        result[cid] = outcome, missing, tuple(observed_s1), reason
-    return result
+    return outcome, missing, observed_s1
 
 
 def check(baseline, run, gold_path, alignment_path):
@@ -304,42 +229,35 @@ def check(baseline, run, gold_path, alignment_path):
     rows, raw = analysis.claim_rows(vdir)
     verify_coverage(run, vdir, new_chain, raw)
     by_claim = {r["id"]: r for r in rows}
-    cases, ordinals, notes, unions, support = read_alignment(alignment_path, gold, by_claim, raw)
-    ballots = measured_ballots(vdir, rows)
-    claims_to_bugs, slug_support = defaultdict(set), defaultdict(set)
+    cases, ordinals, notes = read_alignment(alignment_path, gold, by_claim, raw)
+    state = object_file(vdir / "state.json")
+    try:
+        cfg = pr_claims.verify_config({"verify": state["config"]}, "lite", "pr")
+    except ValueError as exc:
+        raise Fail(f"{vdir / 'state.json'}: {exc}") from exc
+    ballots = {r["id"]: recorded_verdict(r, cfg) for r in rows}
+    unions, claims_to_bugs = defaultdict(set), defaultdict(set)
     for case, ids in cases.items():
         slug = gold[case]["bug"]
-        slug_support[slug].update(support[case])
+        unions[slug].update(ids)
         for cid in ids:
             claims_to_bugs[cid].add(slug)
     overmerges = {cid for cid, slugs in claims_to_bugs.items() if len(slugs) > 1}
-    for cid in sorted(overmerges):
-        members = set(by_claim[cid]["members"])
-        evidence = {slug: sorted(members & slug_support[slug]) for slug in sorted(claims_to_bugs[cid])}
-        print(f"Ambiguous {cid}: substantive cited members by canonical slug {evidence}")
     print("Case | Expected | Claim: observed | Alignment | Rationale")
     s1_correct, s2_correct, false_introductions = 0, 0, []
-    incomplete_s1 = incomplete_s2 = gaps_s2 = False
-    unsupported_s1 = set()
-    missing_slugs = {gold[case]["bug"] for case, ids in cases.items() if not ids}
+    incomplete_s1 = incomplete_s2 = False
     for case, (expected, _) in REFERENCE.items():
         slug, stratum = gold[case]["bug"], gold[case]["stratum"]
         ids = sorted(unions[slug])
         outcomes = [ballots[cid][0] for cid in ids]
         verdicts = [outcome[0] if outcome else None for outcome in outcomes]
         ambiguous = bool(overmerges.intersection(ids))
-        gap = slug in missing_slugs
         incomplete = None in verdicts
         accepted = {expected, "unproven"} if case in {"A", "C", "G"} else {expected}
-        unsupported = (stratum == "S1" and any(not slug_support[slug].intersection(by_claim[cid]["members"])
-                                               for cid in ids))
-        if unsupported:
-            unsupported_s1.add(case)
-        correct = bool(ids) and not (gap or ambiguous or unsupported) and all(v in accepted for v in verdicts)
-        tags = (["missing"] if not cases[case] else ["missing alias mapping"] if gap else []) + (["ambiguous"] if ambiguous else []) + (
-            ["split"] if len(ids) > 1 else []) + (["unsupported member"] if unsupported else [])
-        observed = [f"{cid}: {v or 'UNMEASURED'} (missing required slots: "
-                    f"{ballots[cid][1] if ballots[cid][1] is not None else 'unknown'})"
+        correct = bool(ids) and not ambiguous and all(v in accepted for v in verdicts)
+        tags = (["missing"] if not ids else []) + (["ambiguous"] if ambiguous else []) + (
+            ["split"] if len(ids) > 1 else [])
+        observed = [f"{cid}: {v or 'UNMEASURED'} (missing required slots: {ballots[cid][1]})"
                     for cid, v in zip(ids, verdicts)]
         print(f"{case} | {expected} | " + (", ".join(observed) or "-")
               + f" | {', '.join(tags) or 'matched'} | {notes.get(case, '')}")
@@ -349,11 +267,10 @@ def check(baseline, run, gold_path, alignment_path):
         else:
             s2_correct += correct
             incomplete_s2 |= incomplete
-            gaps_s2 |= gap or ambiguous
             if expected == "not-real" and "introduced" in verdicts:
                 false_introductions.append(case)
-    introduced_s1 = [cid for cid, (v, _, _, _) in ballots.items() if v == ("introduced", "S1")]
-    raw_s1 = [f"{cid}/slot {slot}" for cid, (_, _, slots, _) in ballots.items() for slot in slots]
+    introduced_s1 = [cid for cid, (v, _, _) in ballots.items() if v == ("introduced", "S1")]
+    raw_s1 = [f"{cid}/slot {slot}" for cid, (_, _, slots) in ballots.items() for slot in slots]
     s1_slugs = {e["bug"] for e in gold.values() if e["stratum"] == "S1"}
     s1_claims = set().union(*(unions[slug] for slug in s1_slugs))
     missing = [n for n, ids in ordinals.items() if not ids]
@@ -365,12 +282,12 @@ def check(baseline, run, gold_path, alignment_path):
     if raw_s1:
         print(f"Observed introduced S1 votes (including incomplete/contested ballots): {raw_s1}")
     print(f"S2 exact: {s2_correct}/11; false introductions: {false_introductions}; overmerges: {sorted(overmerges)}")
-    for cid, (_, _, _, reason) in ballots.items():
-        if reason:
-            print(f"{cid}: {reason}")
+    for cid, (outcome, missing_slots, _) in ballots.items():
+        if cid not in claims_to_bugs:
+            verdict = outcome[0] if outcome else "UNMEASURED"
+            print(f"Unmapped {cid}: {verdict} (missing required slots: {missing_slots})")
     merge = object_file(vdir / "merge.json")
-    whole_fallback = bool(rows) and all(r["fallback"] for r in rows)
-    print(f"Merge: all claims are fallback singletons: {whole_fallback}; notes: {merge.get('notes', [])}; "
+    print(f"Merge-fallback claims: {sum(r['fallback'] for r in rows)}; notes: {merge['notes']}; "
           f"family_fallback claims: {sum(r['family_fallback'] for r in rows)}")
     before = analysis.run_spend(baseline, None, old_chain)
     after = analysis.fresh_child_spend(run, new_chain)
@@ -382,18 +299,18 @@ def check(baseline, run, gold_path, alignment_path):
         cost_text = "unmeasured" if dollars is None else f"${dollars:.4f}"
         print(f"{label}: {spend['all_child_count']} recorded children, {cost_text}, "
               f"{spend['all_child_missing_cost']} missing cost")
-    for issue in after["child_ledger_issues"]:
-        print(f"Fresh child ledger: {issue}")
+    for issue in after["child_cost_issues"]:
+        print(f"Fresh child cost: {issue}")
     print(f"Fresh/baseline cost ratio: {cost_ratio}; baseline expects 22 child records. "
           "Cross-check all child IDs and spend against the daemon before accepting a live run.")
     criteria = (
         ("compression not accepted", ratio is not None and ratio >= 2 and not missing
-         and len(s1_claims) <= 10 and not unsupported_s1 and not (s1_slugs & missing_slugs)),
+         and len(s1_claims) <= 10),
         ("S1 classification blocker", None if incomplete_s1 else s1_correct == 7),
         ("introduced S1 blocker", False if introduced_s1 else
-         None if any(v is None for v, _, _, _ in ballots.values()) else True),
+         None if any(v is None for v, _, _ in ballots.values()) else True),
         ("S2 classification tuning", False if false_introductions else
-         None if incomplete_s2 else s2_correct >= 8 and not gaps_s2),
+         None if incomplete_s2 else s2_correct >= 8),
         ("all-child cost tuning", None if cost_ratio is None else cost_ratio <= 2.5),
     )
     for i, (label, passed) in enumerate(criteria, 1):

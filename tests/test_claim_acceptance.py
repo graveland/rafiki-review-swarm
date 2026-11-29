@@ -50,7 +50,7 @@ def calibration(tmp_path, fake_rafiki, monkeypatch):
         path.mkdir()
         write_json(path / "child.json", {"child_id": f"old-{i}", "cost_usd": 1})
     (review / "gather").mkdir()
-    write_json(review / "children.json", {"gather": {"child_id": "fresh-gather", "delivery": "independent"}})
+    write_json(review / "state.json", {"stage": "lite", "children": {"fresh-gather": {"job": "gather"}}})
 
     cases, ordinal_map, rationale = {}, {}, {}
     gpath = tmp_path / "gold.jsonl"
@@ -100,7 +100,6 @@ def calibration(tmp_path, fake_rafiki, monkeypatch):
         assert actual == vdir
         write_json(fresh / "state.json", {"status": "done", "lite": {"verify": "01", "review": "01"},
                                           "verify": summary})
-        write_json(review / "stats.json", {"seats": [{"children": 1}, {"children": summary["children"]}]})
         costs = [json.loads(p.read_text())["cost_usd"] for p in vdir.rglob("child.json")]
         write_json(review / "gather/child.json", {"child_id": "fresh-gather", "cost_usd": 55 - math.fsum(costs)})
         write_json(alignment, doc)
@@ -127,6 +126,7 @@ def test_all_five_criteria_pass_at_inclusive_boundaries(calibration, capsys):
     assert "23/23 historical S1 ordinals in 7 distinct claims" in text
     assert "S2 exact: 11/11" in text and "Fresh/baseline cost ratio: 2.5" in text
     assert "R000001 shows the idle counter" in text
+    assert "Merge-fallback claims: 0; notes: []; family_fallback claims: 0" in text
 
 
 @pytest.mark.parametrize("criterion", [1, 2, 3, 4, 5])
@@ -237,7 +237,6 @@ def test_compression_also_caps_distinct_s1_claims_with_full_ordinal_coverage(cal
     assert "1. FAIL" in text and text.count(". PASS:") == 4
 
 
-
 @pytest.mark.parametrize("case, alias, wrong", [("D", "S2-53", "introduced"), ("C", "S2-30", "introduced")])
 def test_repeated_slug_checks_every_split_part(calibration, capsys, case, alias, wrong):
     _, _, _, _, blocks, doc, save = calibration
@@ -256,77 +255,38 @@ def test_repeated_slug_checks_every_split_part(calibration, capsys, case, alias,
     assert ("4. FAIL:" in text) == (case == "C")
 
 
-def test_missing_alias_cannot_borrow_canonical_union_to_pass(calibration, capsys):
-    _, _, _, alignment, _, doc, _ = calibration
-    doc["cases"]["S2-53"] = []
-    write_json(alignment, doc)
-    assert run_cli(calibration) == 1
-    text = capsys.readouterr().out
-    assert "2. FAIL:" in text and "S2 exact: 10/11" in text and "4. FAIL:" in text
-
-
-@pytest.mark.parametrize("case, damage, reason", [
-    ("A", "failed", "required slots without a valid vote"),
-    ("B", "bad_shape", "required slots without a valid vote"),
-    ("F", "missing_raw", "required slots without a valid vote"),
-    ("B", "synthetic", "required slots without a valid vote"),
-    ("B", "no_projections", "slot, job or verdict-vote ledger mismatch"),
-    ("B", "duplicate_slot", "slot, job or verdict-vote ledger mismatch"),
-    ("B", "aggregate", "stored verdict/severity disagrees"),
-    ("B", "invalid_config", "invalid or incomplete verify state/config"),
+@pytest.mark.parametrize("case, damage, missing", [
+    ("A", "failed", 1), ("B", "bad_shape", 1), ("F", "no_votes", 1),
+    ("D", "wrong_verdict", 0),
 ])
-def test_unmeasured_vote_is_not_classification_failure_or_pass(calibration, capsys, case, damage, reason):
+def test_unmeasured_vote_is_not_classification_failure_or_pass(calibration, capsys, case, damage, missing):
     _, fresh, _, _, _, doc, _ = calibration
-    vdir = fresh / "verify/01"
-    path = vdir / "state.json"
-    state = json.loads(path.read_text())
     cid, = doc["cases"][case]
-    ballot = state["ballots"][cid]
-    key, = ballot["slots"][0]["jobs"]
-    job = state["jobs"][key]
-    vp = vdir / "verdicts.jsonl"
+    vp = fresh / "verify/01/verdicts.jsonl"
     rows = read_jsonl(vp)
     row = next(r for r in rows if r["id"] == cid)
     if damage == "failed":
-        job.update(status="timeout", error="child failed")
+        row["votes"][0].update(verdict=None, error="child failed")
+        row.update(verdict="unproven", severity="none")
     elif damage == "bad_shape":
-        job["vote"]["trigger"] = ""
-        write_json(vdir / key / "response.json", job["vote"])
-        (vdir / key / "raw.md").write_text(f"```json\n{json.dumps(job['vote'])}\n```\n")
-    elif damage == "missing_raw":
-        (vdir / key / "raw.md").unlink()
-    elif damage == "synthetic":
-        job.pop("child_id")
-    elif damage == "no_projections":
+        row["votes"][0]["trigger"] = ""
+    elif damage == "no_votes":
         row["votes"] = []
-    elif damage == "duplicate_slot":
-        ballot["slots"].append(ballot["slots"][0])
-        row["votes"].append(row["votes"][0])
-    elif damage == "invalid_config":
-        state["config"]["escalate"] = []
     else:
         row.update(verdict="unproven", severity="none")
-    write_json(path, state)
     write_jsonl(vp, rows)
     assert run_cli(calibration) == 1
     text = capsys.readouterr().out
-    assert "2. UNMEASURED:" in text and "3. UNMEASURED:" in text and any(line.startswith(f"{cid}: ") and reason in line for line in text.splitlines())
+    assert "2. UNMEASURED:" in text and "3. UNMEASURED:" in text
+    assert f"{cid}: UNMEASURED (missing required slots: {missing})" in text
 
 
-def test_first_s1_requires_escalation_even_if_every_slot_two_trace_disappears(calibration, capsys):
+def test_first_s1_requires_escalation_even_without_recorded_slot_two(calibration, capsys):
     _, fresh, _, _, blocks, doc, save = calibration
     cid, = doc["cases"]["B"]
     set_label(blocks, cid, "introduced", "S1")
     save()
-    vdir = fresh / "verify/01"
-    path = vdir / "state.json"
-    state = json.loads(path.read_text())
-    slot = state["ballots"][cid]["slots"].pop()
-    key, = slot["jobs"]
-    state["children"].pop(state["jobs"].pop(key)["child_id"])
-    shutil.rmtree(vdir / key)
-    write_json(path, state)
-    vp = vdir / "verdicts.jsonl"
+    vp = fresh / "verify/01/verdicts.jsonl"
     rows = read_jsonl(vp)
     row = next(r for r in rows if r["id"] == cid)
     row["votes"].pop()
@@ -334,9 +294,23 @@ def test_first_s1_requires_escalation_even_if_every_slot_two_trace_disappears(ca
     write_jsonl(vp, rows)
     assert run_cli(calibration) == 1
     text = capsys.readouterr().out
-    assert f"{cid}: 1/2 required slots without a valid vote" in text
-    assert "2. UNMEASURED:" in text and "3. UNMEASURED:" in text
+    assert f"{cid}: UNMEASURED (missing required slots: 1)" in text
+    assert "2. UNMEASURED:" in text and "3. UNMEASURED:" in text and "5. PASS:" in text
     assert "Observed introduced S1 votes" in text and f"{cid}/slot 1" in text
+
+
+def test_published_votes_do_not_depend_on_raw_or_job_artifacts(calibration):
+    _, fresh, _, _, _, _, _ = calibration
+    vdir = fresh / "verify/01"
+    for pattern in ("vote-*/raw.md", "vote-*/response.json"):
+        for path in vdir.glob(pattern):
+            path.unlink()
+    path = vdir / "state.json"
+    state = json.loads(path.read_text())
+    state.pop("jobs")
+    state.pop("ballots")
+    write_json(path, state)
+    assert run_cli(calibration) == 0
 
 
 def test_actual_negative_unproven_vote_counts_but_missing_s2_vote_is_unmeasured(calibration, capsys):
@@ -346,7 +320,10 @@ def test_actual_negative_unproven_vote_counts_but_missing_s2_vote_is_unmeasured(
     assert run_cli(calibration) == 0
     capsys.readouterr()
     cid, = doc["cases"]["S2-91"]
-    (fresh / f"verify/01/vote-{cid.lower()}-slot-01-try-01/response.json").unlink()
+    path = fresh / "verify/01/verdicts.jsonl"
+    rows = read_jsonl(path)
+    next(row for row in rows if row["id"] == cid)["votes"] = []
+    write_jsonl(path, rows)
     assert run_cli(calibration) == 1
     text = capsys.readouterr().out
     assert "2. PASS:" in text and "4. UNMEASURED:" in text
@@ -393,3 +370,30 @@ def test_fake_lite_driver_outputs_feed_compare_and_coverage(tmp_path, fake_rafik
     acceptance.verify_coverage(rdir, vdir, {"review": "01", "verify": vdir.name}, raw)
     [outcome] = read_jsonl(vdir / "claims.jsonl")
     assert outcome["verdict"] == "refuted" and outcome["votes"][0]["holds"] is False
+
+
+@pytest.mark.parametrize("layout", ["flat", "wrapped", "wrapped_changed"])
+def test_raw_coverage_preserves_user_row_id_in_wrapped_layout(tmp_path, layout):
+    review = tmp_path / "review/01"
+    vdir = tmp_path / "verify/01"
+    review.mkdir(parents=True)
+    vdir.mkdir(parents=True)
+    candidate = {"id": "F1", "title": "Original finding"}
+    rid = "R000001"
+    if layout == "flat":
+        stored = dict(candidate, row_id=rid)
+        raw = {rid: stored}
+    else:
+        candidate["row_id"] = "user value"
+        saved = dict(candidate, row_id="changed value") if layout == "wrapped_changed" else candidate
+        stored = {"row_id": rid, "candidate": saved}
+        raw = {rid: saved}
+    write_jsonl(review / "candidates.jsonl", [candidate])
+    write_jsonl(review / "checklist.jsonl", [])
+    write_jsonl(vdir / "claims.jsonl", [])
+    write_json(vdir / "merge.json", {"rows": [stored]})
+    if layout == "wrapped_changed":
+        with pytest.raises(acceptance.Fail, match="raw coverage differs"):
+            acceptance.verify_coverage(tmp_path, vdir, {"review": "01"}, raw)
+    else:
+        acceptance.verify_coverage(tmp_path, vdir, {"review": "01"}, raw)

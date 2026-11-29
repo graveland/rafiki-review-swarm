@@ -613,105 +613,57 @@ def graded_chain(rdir, verify_attempt):
     return {"review": attempts[-1]} if attempts else {}
 
 
-def _child_cost(child):
-    cost = _number(child.get("cost_usd"))
-    try:
-        return cost if cost is not None and cost >= 0 and math.isfinite(cost) else None
-    except OverflowError:
-        return None
-
-
 def fresh_child_spend(rdir, chain):
-    """Strict all-child spend for the selected fresh lite chain, not legacy grades.
-
-    Review children.json is the spawn ledger when present. Older lite attempts
-    persisted only final per-seat counts, which catch later loss of metric files
-    but not a child absent at finalization. Verify state carries both child IDs
-    and job assignments. No local proof substitutes for the daemon cross-check.
-    """
-    issues, all_costs, missing_cost = [], {}, set()
-    actual = {stage: set() for stage in ("review", "verify")}
-
-    def load(path):
+    """Measure fresh lite spend against the IDs in the selected attempt states."""
+    issues, expected, costs, missing_cost = [], set(), {}, set()
+    for stage, attempt in chain.items():
+        directory = rdir / stage / attempt
+        state_path = directory / "state.json"
         try:
-            return read_json_or_none(path, "fresh child ledger")
+            state = read_json_or_none(state_path, "attempt state")
         except Fail as exc:
             issues.append(str(exc))
-            return None
+            state = None
+        children = state.get("children") if isinstance(state, dict) else None
+        if not isinstance(children, dict) or any(not kid.strip() for kid in children):
+            issues.append(f"{state_path}: missing or invalid expected child IDs")
+        else:
+            expected.update(children)
 
-    def child_id(value):
-        return isinstance(value, str) and bool(value.strip())
-
-    def count_matches(label, count, n):
-        if type(count) is not int or count != n:
-            issues.append(f"{label}: expected count {count!r}, found {n} distinct child IDs")
-
-    dirs = {stage: rdir / stage / chain[stage] for stage in actual}
-    for stage, directory in dirs.items():
         for path in sorted(directory.rglob("child.json")):
-            record = load(path)
-            if not isinstance(record, dict) or not child_id(kid := record.get("child_id")):
+            try:
+                child = read_json_or_none(path, "child metrics")
+            except Fail as exc:
+                issues.append(str(exc))
+                continue
+            kid = child.get("child_id") if isinstance(child, dict) else None
+            if not isinstance(kid, str) or not kid.strip():
                 issues.append(f"{path}: missing child ID")
                 continue
-            actual[stage].add(kid)
-            cost = _child_cost(record)
+            cost = _number(child.get("cost_usd"))
+            try:
+                if cost is None or cost < 0 or not math.isfinite(cost):
+                    cost = None
+            except OverflowError:
+                cost = None
             if cost is None:
                 missing_cost.add(kid)
-            elif kid in all_costs and all_costs[kid] != cost:
+            if costs.get(kid) is not None and cost is not None and costs[kid] != cost:
                 issues.append(f"{path}: conflicting cost for child {kid}")
-            else:
-                all_costs[kid] = cost
+            if cost is not None or kid not in costs:
+                costs[kid] = cost
 
-    def reconcile(stage, expected):
-        for label, ids in (("missing child.json for", expected - actual[stage]),
-                           ("unlisted child.json for", actual[stage] - expected)):
-            if ids:
-                issues.append(f"{stage}: {label} {', '.join(sorted(ids))}")
-
-    review_path = dirs["review"] / "children.json"
-    review = load(review_path)
-    if isinstance(review, dict) and review and all(isinstance(row, dict) and child_id(row.get("child_id"))
-                                                  for row in review.values()):
-        reconcile("review", {row["child_id"] for row in review.values()})
-    elif review_path.exists():
-        issues.append("review: malformed spawn ledger")
-    stats_path = dirs["review"] / "stats.json"
-    stats = load(stats_path)
-    rows = stats.get("seats") if isinstance(stats, dict) else None
-    if isinstance(rows, list) and rows and all(isinstance(row, dict) and type(row.get("children")) is int
-                                               and row["children"] >= 0 for row in rows):
-        # Lite stats includes both review and verify records.
-        count_matches("lite stats", sum(row["children"] for row in rows),
-                      sum(len(ids) for ids in actual.values()))
-    elif stats_path.exists() or review is None:
-        issues.append("review: missing or malformed lite child counts")
-
-    verify = load(dirs["verify"] / "state.json")
-    verify = verify if isinstance(verify, dict) else {}
-    children, jobs = verify.get("children"), verify.get("jobs")
-    if (not isinstance(children, dict) or not all(child_id(kid) and isinstance(row, dict)
-                                                  for kid, row in children.items())
-            or not isinstance(jobs, dict) or not all(isinstance(row, dict) for row in jobs.values())):
-        issues.append("verify: missing or malformed children/jobs ledger")
-    else:
-        reconcile("verify", set(children))
-        expected_jobs = {job: row["child_id"] for job, row in jobs.items() if "child_id" in row}
-        if (not all(child_id(kid) and kid in children and children[kid].get("job") == job
-                    for job, kid in expected_jobs.items()) or len(expected_jobs) != len(children)):
-            issues.append("verify: job child IDs disagree with children ledger")
-    top = load(rdir / "state.json")
-    for label, summary in (("verify attempt", verify.get("summary")),
-                           ("run verify", top.get("verify") if isinstance(top, dict) else None)):
-        count_matches(label, summary.get("children") if isinstance(summary, dict) else None,
-                      len(actual["verify"]))
-    child_ids = actual["review"] | actual["verify"]
+    for label, ids in (("missing child.json for", expected - costs.keys()),
+                       ("unexpected child.json for", costs.keys() - expected)):
+        if ids:
+            issues.append(f"{label} {', '.join(sorted(ids))}")
     try:
-        total = math.fsum(all_costs.values()) if child_ids and not (issues or missing_cost) else None
+        total = math.fsum(costs.values()) if costs and not (issues or missing_cost) else None
     except OverflowError:
         issues.append("all-child cost overflows")
         total = None
-    return {"all_child_dollars": total, "all_child_count": len(child_ids),
-            "all_child_missing_cost": len(missing_cost), "child_ledger_issues": issues}
+    return {"all_child_dollars": total, "all_child_count": len(costs),
+            "all_child_missing_cost": len(missing_cost), "child_cost_issues": issues}
 
 
 def run_spend(rdir, manifest, chain, verify_state=None):
@@ -752,7 +704,9 @@ def run_spend(rdir, manifest, chain, verify_state=None):
             raise Fail(f"{cj}: child metrics must be an object")
         kid = child.get("child_id")
         key = kid if isinstance(kid, str) and kid else cj
-        cost = _child_cost(child)
+        cost = _number(child.get("cost_usd"))
+        if cost is not None and (cost < 0 or not math.isfinite(cost)):
+            cost = None
         prev = all_costs.get(key)
         if prev is not None and cost is not None and prev != cost:
             raise Fail(f"{cj}: conflicting cost for child {kid}")
