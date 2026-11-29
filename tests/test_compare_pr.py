@@ -10,6 +10,7 @@ The runs here are hand-built directories: no stage, no daemon, no model.
 """
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -543,8 +544,6 @@ def test_location_only_and_conflicting_members_do_not_establish_claim_identity(t
 
 @pytest.mark.parametrize("legacy_null", [False, True])
 def test_human_real_grade_counts_even_near_negative_gold(tmp_path, legacy_null):
-    from types import SimpleNamespace
-
     gold = [dict(gold_entry(slug, titles=(slug,)), expected_verdict=verdict)
             for slug, verdict in [("negative", "not-real"), ("old", "pre-existing")]]
     home = make_home(tmp_path, gold)
@@ -610,7 +609,8 @@ def test_nearby_suggestions_do_not_override_exact_title_or_corrupt_reviewed_alig
     assert proposal["nearby"] == {"other": ["R000002"]}
     if issue:
         assert issue in proposal["alignment_issue"] and proposal["ambiguous"]
-        assert row["precision"] is None and row["recall"] is None
+        assert row["precision"] == 1 and row["recall"] is None
+        assert row["gold_matched"] == row["gold_detected"] == []
         assert row["classification"][0]["status"] == "ambiguous"
     else:
         assert proposal["bug"] == "exact" and not proposal["ambiguous"]
@@ -641,56 +641,97 @@ def test_a_reviewed_negative_bug_never_credits_an_introduction(tmp_path, conflic
         ("introduced", "S2", [member("other.go", 1, "confirmed", "updated wording")]),
     ])
     row = one_row(home, run_id)
-    assert row["precision_numerator"] == 0 and row["recall"] is None
+    assert row["recall"] is None and row["gold_detected"] == []
     if conflicting:
-        assert row["precision"] is None and row["classification_accuracy"] is None
+        assert row["precision"] == 1 and row["classification_accuracy"] is None
+        assert row["gold_matched"] == []
         assert all(c["status"] == "ambiguous" for c in row["classification"])
     else:
         assert row["precision"] == 0 and row["classification_accuracy"] == 0
         assert row["classification"][0]["observed"] == ["introduced"]
 
 
-@pytest.mark.parametrize("old_sheet", [False, True])
-def test_human_wrong_overrides_gold_without_changing_triage_disposition(tmp_path, old_sheet):
-    from types import SimpleNamespace
-
-    home = make_home(tmp_path, [gold_entry("known", titles=("Exact",))])
+@pytest.mark.parametrize("bad_grade", ["wrong", "nit"])
+@pytest.mark.parametrize("actual", ["introduced", "not-real"])
+def test_human_negative_rejects_exact_alignment_then_review_measures_miss(tmp_path, bad_grade, actual):
+    gold = [dict(gold_entry("known", titles=("Exact",)), case="A", expected_verdict=actual)]
+    home = make_home(tmp_path, gold)
     run_id = "20260101-000001"
     rdir = make_run(home, run_id)
     write_claim_attempt(rdir / "verify/01", [
-        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "Exact")]),
+        (actual, "S2" if actual == "introduced" else "none", [member("pkg/a.go", 100, "confirmed", "Exact")]),
     ])
     args = SimpleNamespace(run=run_id, verify="01")
     analysis.grade(home, args)
     key = "verify/01/C01"
     sheet = rdir / "grades.jsonl"
-    records = analysis.sheet_records(rdir)
-    claim = next(g for g in records if g["issue"] == key)
+    claim = next(g for g in analysis.sheet_records(rdir) if g["issue"] == key)
     assert claim["grade"] == "" and "bug" not in claim and "graded_by" not in claim
     assert claim["gold_grade"] == "real" and claim["gold_bug"] == "known"
-    if old_sheet:
-        del claim["gold_grade"], claim["gold_bug"]
-        claim.update(grade="real", bug="known", graded_by="gold:mgo-720")
-        write_jsonl(sheet, records)
     analysis.set_disposition(rdir, key, "disagree")
-    assert one_row(home, run_id)["precision"] == 1  # Triage is not calibration.
+    row = one_row(home, run_id)
+    assert row["classification_accuracy"] == 1 and row["gold_matched"] == ["known"]
+    assert row["precision"] == (1 if actual == "introduced" else None)
+
     records = analysis.sheet_records(rdir)
-    next(g for g in records if g["issue"] == key)["grade"] = "wrong"
+    next(g for g in records if g["issue"] == key).update(grade=bad_grade, bug="known")
     write_jsonl(sheet, records)
-    for regrade in (False, True):
-        if regrade:
-            analysis.grade(home, args)
-        row = one_row(home, run_id)
-        assert row["precision"] == row["recall"] == 0 and row["gold_detected"] == []
-        saved = next(g for g in analysis.sheet_records(rdir) if g["issue"] == key)
-        assert saved["grade"] == "wrong" and saved["disposition"] == "disagree"
+    row = one_row(home, run_id)
+    assert row["precision"] == (0 if actual == "introduced" else None)
+    assert row["recall"] is row["classification_accuracy"] is None
+    assert row["gold_matched"] == row["gold_detected"] == []
+    assert row["alignment_suggestions"]["C01"]["rejected"]
+    case = row["classification"][0]
+    assert case["status"] == "unaligned" and case["observed"] == [] and case["suggestions"] == ["C01"]
+
+    next(g for g in records if g["issue"] == "verify/01/gold/case/A")["alignment_review"] = "missing"
+    write_jsonl(sheet, records)
+    analysis.grade(home, args)
+    row = one_row(home, run_id)
+    assert row["recall"] == (0 if actual == "introduced" else None)
+    assert row["classification_accuracy"] == 0 and row["classification"][0]["status"] == "missing"
+    saved = next(g for g in analysis.sheet_records(rdir) if g["issue"] == key)
+    assert saved["grade"] == bad_grade and saved["disposition"] == "disagree"
+
+
+def test_legacy_claim_seed_does_not_infer_human_grade_from_changed_gold(tmp_path):
+    gold = [gold_entry("known", grade="mixed", titles=("Exact",)),
+            gold_entry("other", grade="wrong", titles=("Different",))]
+    home = make_home(tmp_path, gold)
+    gold_path = home.projects / PROJECT / "gold/mgo-720.jsonl"
+    gold_bytes = gold_path.read_bytes()
+    run_id = "20260101-000001"
+    key = "verify/01/C01"
+    seed = {"gold_expected_verdict": "introduced", "gold_cases": ["known"], "alignment": {"bug": "known"}}
+    old = {"issue": key, "grade": "real", "bug": "known", "graded_by": "gold:mgo-720", **seed}
+    rdir = make_run(home, run_id, grades=[old])
+    write_claim_attempt(rdir / "verify/01", [
+        ("introduced", "S2", [member("pkg/a.go", 102, "confirmed", "Reworded")]),
+    ])
+    args = SimpleNamespace(run=run_id, verify="01")
+    assert one_row(home, run_id)["precision"] is None
+    analysis.grade(home, args)
+    assert one_row(home, run_id)["precision"] is None
+    assert "unconfirmed gold seed" in (rdir / "grades.md").read_text()
+    records = analysis.sheet_records(rdir)
+    claim = next(g for g in records if g["issue"] == key)
+    assert all(claim[k] == old[k] for k in ("grade", "bug", "graded_by"))
+    assert claim["legacy_gold_seed"] == seed
+    claim.update(bug="other", grade="real")
+    write_jsonl(rdir / "grades.jsonl", records)
+    assert one_row(home, run_id)["gold_matched"] == []
+    claim["graded_by"] = "reviewer"
+    write_jsonl(rdir / "grades.jsonl", records)
+    row = one_row(home, run_id)
+    assert row["gold_matched"] == ["other"] and row["gold_detected"] == []
+    assert row["precision"] == 0 and row["recall"] is None
+    assert gold_path.read_bytes() == gold_bytes
 
 
 def test_explicit_missing_case_measures_nonempty_recall_and_survives_regrade(tmp_path):
-    from types import SimpleNamespace
-
     gold = [dict(gold_entry("reported", titles=("Exact",)), case="A"),
-            dict(gold_entry("omitted", titles=("Omitted",)), case="B")]
+            dict(gold_entry("omitted", titles=("Omitted",), locations=("omitted.go:55",)),
+                 case="B", description="B drops a row")]
     home = make_home(tmp_path, gold)
     run_id = "20260101-000001"
     unrelated = {"issue": "verify/01/C01", "grade": "wrong", "disposition": "agree"}
@@ -704,6 +745,11 @@ def test_explicit_missing_case_measures_nonempty_recall_and_survives_regrade(tmp
     row = one_row(home, run_id)
     assert row["recall"] is None and row["classification_accuracy"] is None
     assert row["classification"][1]["status"] == "unaligned"
+    sheet_md = (rdir / "grades.md").read_text()
+    for detail in ("verify/02/gold/case/B", "Expected verdict: introduced", "Description: B drops a row",
+                   "Titles: Omitted", "Locations: omitted.go:55", "Mechanism: wrong counter",
+                   "Consequence: extra work", "R000001 at pkg/a.go:100: Exact", "Evidence: Exact: what goes wrong"):
+        assert detail in sheet_md
     records = analysis.sheet_records(rdir)
     missing = next(g for g in records if g["issue"] == "verify/02/gold/case/B")
     assert missing["alignment_review"] == ""
@@ -719,9 +765,10 @@ def test_explicit_missing_case_measures_nonempty_recall_and_survives_regrade(tmp
     assert row["classification"][1]["observed"] == []
 
 
-@pytest.mark.parametrize("overmerge", [False, True])
-def test_reviewed_bug_resolves_shared_exact_identity_but_not_a_distinct_member(tmp_path, overmerge):
-    gold = [gold_entry("alpha", titles=("Shared",)),
+@pytest.mark.parametrize("second_title", [None, "Beta only", "Alpha only"])
+def test_reviewed_bug_resolves_shared_exact_identity_but_not_a_distinct_member(tmp_path, second_title):
+    overmerge = second_title is not None
+    gold = [gold_entry("alpha", titles=("Shared", "Alpha only")),
             gold_entry("beta", grade="wrong", titles=("Shared", "Beta only"))]
     home = make_home(tmp_path, gold)
     run_id = "20260101-000001"
@@ -729,14 +776,100 @@ def test_reviewed_bug_resolves_shared_exact_identity_but_not_a_distinct_member(t
     rdir = make_run(home, run_id)
     findings = [member("pkg/a.go", 100, "confirmed", "Shared")]
     if overmerge:
-        findings.append(member("pkg/a.go", 100, "confirmed", "Beta only"))
+        findings.append(member("pkg/a.go", 100, "confirmed", second_title))
     write_claim_attempt(rdir / "verify/01", [("introduced", "S2", findings)])
     assert one_row(home, run_id)["alignment_suggestions"]["C01"]["ambiguous"]
-    write_jsonl(rdir / "grades.jsonl", [{"issue": key, "grade": "real", "bug": "alpha"}])
+    analysis.grade(home, SimpleNamespace(run=run_id, verify="01"))
+    records = analysis.sheet_records(rdir)
+    next(g for g in records if g["issue"] == key).update(grade="real", bug="alpha")
+    write_jsonl(rdir / "grades.jsonl", records)
     row = one_row(home, run_id)
     assert row["introduced_without_grade_or_exact_gold"] == 0
     assert row["alignment_suggestions"]["C01"]["ambiguous"] == overmerge
-    assert row["precision"] == (None if overmerge else 1)
+    assert row["precision"] == 1
     assert row["recall"] == (None if overmerge else 1)
     assert [c["status"] for c in row["classification"]] == (
         ["ambiguous", "ambiguous"] if overmerge else ["matched", "unaligned"])
+
+
+@pytest.mark.parametrize("has_clean_claim", [False, True])
+def test_graded_overmerge_gets_precision_without_mapping(tmp_path, has_clean_claim):
+    gold = [gold_entry(slug, titles=(slug,)) for slug in ("alpha", "beta", "clean")]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id)
+    blocks = [("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "alpha"),
+                                   member("other.go", 120, "confirmed", "beta")])]
+    if has_clean_claim:
+        blocks.append(("introduced", "S2", [member("pkg/a.go", 101, "confirmed", "clean")]))
+    write_claim_attempt(rdir / "verify/01", blocks)
+    analysis.grade(home, SimpleNamespace(run=run_id, verify="01"))
+    sheet = rdir / "grades.jsonl"
+    records = analysis.sheet_records(rdir)
+    claim = next(g for g in records if g["issue"] == "verify/01/C01")
+    for grade in ("real", "mixed", "wrong"):
+        claim["grade"] = grade
+        write_jsonl(sheet, records)
+        row = one_row(home, run_id)
+        assert row["precision"] == (1 if grade != "wrong" else 0.5 if has_clean_claim else 0)
+        assert row["precision_numerator"] == (grade != "wrong") + has_clean_claim
+        assert row["precision_denominator"] == row["introduced_with_grade_or_exact_gold"] == 1 + has_clean_claim
+        assert row["recall"] is row["classification_accuracy"] is None
+        assert row["gold_matched"] == row["gold_detected"] == (["clean"] if has_clean_claim else [])
+        proposal = row["alignment_suggestions"]["C01"]
+        assert proposal["bug"] is None and proposal["ambiguous"] == (grade != "wrong")
+
+
+@pytest.mark.parametrize("value", ["Missing", "absent", True, None, 0])
+def test_invalid_alignment_review_fails_grade_and_compare(tmp_path, value):
+    home = make_home(tmp_path, [dict(gold_entry("known"), case="A")])
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id)
+    write_claim_attempt(rdir / "verify/01", [])
+    args = SimpleNamespace(run=run_id, verify="01")
+    analysis.grade(home, args)
+    key = "verify/01/gold/case/A"
+    sheet = rdir / "grades.jsonl"
+    records = analysis.sheet_records(rdir)
+    records[0]["alignment_review"] = value
+    write_jsonl(sheet, records)
+    before = sheet.read_bytes()
+    pattern = rf"grades\.jsonl:1: '{key}': alignment_review"
+    with pytest.raises(Fail, match=pattern):
+        one_row(home, run_id)
+    with pytest.raises(Fail, match=pattern):
+        analysis.grade(home, args)
+    assert sheet.read_bytes() == before
+
+
+@pytest.mark.parametrize("case", ["A", None])
+def test_revision_matched_gold_requires_bug_for_claim_grading(tmp_path, case):
+    gold = dict(gold_entry("known"), case=case)
+    del gold["bug"]
+    home = make_home(tmp_path, [gold])
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id)
+    write_claim_attempt(rdir / "verify/01", [])
+    with pytest.raises(Fail, match="/gold: case .* needs a nonempty bug slug"):
+        one_row(home, run_id)
+    with pytest.raises(Fail, match="/gold: case .* needs a nonempty bug slug"):
+        analysis.grade(home, SimpleNamespace(run=run_id, verify="01"))
+    assert not (rdir / "grades.jsonl").exists()
+
+
+def test_reviewed_missing_does_not_ignore_another_aligned_claim(tmp_path):
+    home = make_home(tmp_path, [dict(gold_entry("known", titles=("Exact",)), case="A")])
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id)
+    write_claim_attempt(rdir / "verify/01", [
+        ("introduced", "S2", [member("pkg/a.go", line, "confirmed", "Exact")]) for line in (100, 101)
+    ])
+    analysis.grade(home, SimpleNamespace(run=run_id, verify="01"))
+    records = {g["issue"]: g for g in analysis.sheet_records(rdir)}
+    records["verify/01/C01"]["grade"] = "wrong"
+    records["verify/01/gold/case/A"]["alignment_review"] = "missing"
+    write_jsonl(rdir / "grades.jsonl", records.values())
+    row = one_row(home, run_id)
+    case = row["classification"][0]
+    assert case["status"] == "ambiguous" and case["claim_ids"] == ["C02"]
+    assert row["precision"] == 0.5 and row["recall"] is row["classification_accuracy"] is None

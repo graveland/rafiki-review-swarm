@@ -499,7 +499,7 @@ def latest_verdicts(rdir):
 DISPOSITIONS = ("agree", "disagree", "need-info")
 
 
-def sheet_records(rdir):
+def sheet_records(rdir, *, validate_alignment=False):
     """Every record in the run's grading sheet, in file order. A sheet that
     exists but does not parse, or a line that is not an object, is a Fail naming
     it: the sheet is the human annotation a comparison and a delta both read, and
@@ -517,6 +517,8 @@ def sheet_records(rdir):
             raise Fail(f"{gfile}:{n}: {e}") from e
         if not isinstance(g, dict):
             raise Fail(f"{gfile}:{n}: a grading sheet record must be an object, got {type(g).__name__}")
+        if validate_alignment and g.get("alignment_review", "") not in ("", "missing"):
+            raise Fail(f"{gfile}:{n}: {g.get('issue')!r}: alignment_review must be blank or 'missing'")
         out.append(g)
     return out
 
@@ -709,13 +711,19 @@ def expected_verdict(entry):
     return "introduced" if entry.get("grade") in REAL_GRADES else None
 
 
-def project_gold(home, rdir, run):
+def project_gold(home, rdir, run, *, require_slug=False):
     name = (run.get("project") or {}).get("name") if isinstance(run.get("project"), dict) else None
     if not name:
         raise Fail(f"{rdir / 'run.json'}: no project name, so no gold set to compare against")
-    entries = gold_for_head(read_gold(home.project_dir(name, run.get("target"))), run.get("head"))
+    pdir = home.project_dir(name, run.get("target"))
+    entries = gold_for_head(read_gold(pdir), run.get("head"))
     base = str(run.get("base") or "")
-    return name, [e for e in entries if "base" not in e or (e["base"] and base.startswith(str(e["base"])))]
+    entries = [e for e in entries if "base" not in e or (e["base"] and base.startswith(str(e["base"])))]
+    if require_slug:
+        for e in entries:
+            if not isinstance(e.get("bug"), str) or not e["bug"].strip():
+                raise Fail(f"{pdir / 'gold'}: case {e.get('case')!r} needs a nonempty bug slug")
+    return name, entries
 
 
 def claim_key(attempt, claim_id):
@@ -723,26 +731,12 @@ def claim_key(attempt, claim_id):
 
 
 def gold_case_key(attempt, entry):
-    kind, identity = ("case", entry["case"]) if entry.get("case") else ("bug", entry.get("bug"))
-    return f"verify/{attempt}/gold/{kind}/{identity}" if identity else None
+    kind, identity = ("case", entry["case"]) if entry.get("case") else ("bug", entry["bug"])
+    return f"verify/{attempt}/gold/{kind}/{identity}"
 
 
-def claim_review(record, by_slug):
-    """Keep human fields separate from imported gold. Recover edits to an old
-    seeded grade only if the original gold proposal can still be identified.
-    An unchanged or unrecoverable seed requires explicit human provenance."""
-    if not str(record.get("graded_by") or "").startswith("gold:"):
-        return record
-    seed = record.get("legacy_gold_seed", record)
-    slug = (seed.get("alignment") or {}).get("bug")
-    entries = by_slug.get(slug, [])
-    if (slug and entries and seed.get("gold_expected_verdict") is not None
-            and [e.get("case") or slug for e in entries] == seed.get("gold_cases")
-            and all(expected_verdict(e) == seed["gold_expected_verdict"] for e in entries)
-            and (not entries[0].get("ref") or record["graded_by"] == f"gold:{entries[0]['ref']}")):
-        if record.get("grade") in (*REAL_GRADES, "nit", "wrong") and record["grade"] != entries[0].get("grade", ""):
-            return {"grade": record["grade"]}
-    return {}
+def seeded_claim_record(record):
+    return str(record.get("graded_by") or "").startswith("gold:")
 
 
 def propose_alignment(verdicts, raw, gold):
@@ -786,14 +780,17 @@ def resolve_alignment(proposal, record, expected_by_slug):
     """Resolve strong evidence only. A human bug must name current-revision gold."""
     exact = proposal["exact"]
     human = record.get("bug")
+    if record.get("grade") in ("nit", "wrong"):
+        return {**proposal, "bug": None, "reviewed_bug": human, "ambiguous": False,
+                "rejected": True, "alignment_issue": "alignment rejected by human grade"}
     slug = proposal["bug"]
     issue = None
     if human is not None and human != "":
         if not isinstance(human, str) or human not in expected_by_slug:
             issue = "reviewed bug is not in the run's revision-matched gold"
-        elif exact and (set().union(*map(set, exact.values())) - set(exact.get(human, []))):
-            # A reviewer can disambiguate competing identities for the same
-            # evidence, but cannot drop a member pointing to a different bug.
+        elif any(set(members) != set(exact.get(human, [])) for members in exact.values()):
+            # Disambiguation is safe only when every competing identity refers
+            # to the same members. Unequal member sets can signal an overmerge.
             issue = "reviewed bug conflicts with an exact member identity"
         else:
             slug = human
@@ -802,7 +799,7 @@ def resolve_alignment(proposal, record, expected_by_slug):
     if slug and len(expected_by_slug[slug]) > 1:
         issue = issue or "conflicting expected verdicts for this bug"
     return {**proposal, "bug": None if issue else slug,
-            "reviewed_bug": human, "ambiguous": issue is not None, "alignment_issue": issue}
+            "reviewed_bug": human, "ambiguous": issue is not None, "rejected": False, "alignment_issue": issue}
 
 
 def claim_comparison(attempt, verdicts, raw, gold, records):
@@ -816,7 +813,11 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
     for claim in verdicts:
         cid, actual = claim["id"], claim["verdict"]
         counts[actual] += 1
-        record = claim_review(records.get(claim_key(attempt, cid), {}), by_slug)
+        record = records.get(claim_key(attempt, cid), {})
+        # Seeded values have no reliable snapshot to distinguish a human edit
+        # from changed gold. The reviewer must explicitly confirm the fields.
+        if seeded_claim_record(record):
+            record = {}
         proposal = proposals[cid] = resolve_alignment(proposals[cid], record, expected_by_slug)
         slug = proposal["bug"]
         if slug:
@@ -828,10 +829,12 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
                           or record.get("expected_verdict") not in (None, "", "introduced"))
         has_grade_or_match = bool(slug or human_negative or human_grade in REAL_GRADES)
         evidence += has_grade_or_match
-        precision_measured |= human_negative or (has_grade_or_match and not proposal["ambiguous"])
-        if human_negative or proposal["ambiguous"]:
+        precision_measured |= has_grade_or_match
+        if human_negative:
             continue
-        if slug in positives or (not slug and human_grade in REAL_GRADES):
+        # Precision grades the claim. Only a resolved positive identity can
+        # earn detection credit, and aligned negative gold still vetoes credit.
+        if slug in positives or (slug is None and human_grade in REAL_GRADES):
             numerator += 1
             if slug:
                 detected.add(slug)
@@ -881,17 +884,20 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
 
 
 def grade_claims(home, rdir, run, attempts):
-    _, gold = project_gold(home, rdir, run)
-    records = {g["issue"]: g for g in sheet_records(rdir)}
+    _, gold = project_gold(home, rdir, run, require_slug=True)
+    records = {g["issue"]: g for g in sheet_records(rdir, validate_alignment=True)}
     lines = [f"# Grading sheet: run {run['run_id']}, verify {','.join(attempts)}", "",
              'Grade each claim once: set "grade" to real | nit | wrong | mixed in grades.jsonl.',
              'Dispositions are for triage only; "disagree" does not set a grade or change metrics.',
+             'A human "wrong" or "nit" rejects the alignment. "Real" or "mixed" can count for precision '
+             'without an alignment, but never turns aligned negative gold into an introduced bug.',
              "Gold fields and alignment suggestions are proposals, not editable human judgments.",
              'For a reviewed alignment, check the member mechanism and consequence and set "bug" to the canonical slug.',
              'For a record still marked "gold:" in "graded_by", replace that marker with your name to confirm the '
              'human fields; clear any unconfirmed "bug" or "grade" first.',
              'To record a reviewed miss, check all claims and set "alignment_review" to "missing" on that '
-             'attempt\'s gold case record. Leave it blank if unreviewed. Conflicting strong matches remain ambiguous.', ""]
+             'attempt\'s gold case record. Leave it blank if unreviewed, even after rejecting a claim alignment. '
+             'Conflicting strong matches remain ambiguous. Recall is by bug slug, not by case.', ""]
     for attempt in attempts:
         verdicts, raw = claim_rows(rdir / "verify" / attempt)
         by_slug, proposed = propose_alignment(verdicts, raw, gold)
@@ -905,8 +911,7 @@ def grade_claims(home, rdir, run, attempts):
             previous = records.get(key, {})
             rec = {"issue": key, "grade": "", "note": ""}
             rec.update(previous)
-            if str(rec.get("graded_by") or "").startswith("gold:"):
-                # Keep the original proposal available when refreshing evidence.
+            if seeded_claim_record(rec):
                 rec.setdefault("legacy_gold_seed", {
                     k: previous.get(k) for k in ("alignment", "gold_cases", "gold_expected_verdict")})
             rec.update({"actual_verdict": claim["verdict"], "gold_expected_verdict": expected,
@@ -914,17 +919,32 @@ def grade_claims(home, rdir, run, attempts):
                         "gold_cases": [e.get("case") or e["bug"] for e in entries], "alignment": hit,
                         "title": claim["title"], "members": claim["members"], "fallback": claim["fallback"]})
             records[key] = rec
-            lines += [f"## {key}  grade: {rec['grade'] or '___'}",
+            seeded = " (unconfirmed gold seed)" if seeded_claim_record(rec) else ""
+            lines += [f"## {key}  grade: {rec['grade'] or '___'}{seeded}",
                       f"- {claim['verdict']} / expected {rec.get('expected_verdict') or expected or '?'}: {claim['title']}",
-                      f"- Proposed member matches: {json.dumps(hit, sort_keys=True)}", ""]
+                      f"- Mechanism: {claim['mechanism']}",
+                      f"- Consequence: {claim['consequence']}",
+                      f"- Proposed member matches: {json.dumps(hit, sort_keys=True)}"]
+            lines.append("- Members:")
+            for rid in claim["members"]:
+                member = raw[rid]
+                location = f"{member.get('file') or '?'}:{member.get('line', '?')}"
+                text = f"  - {rid} at {location}: {member.get('title') or '(no title)'}"
+                if member.get("claim"):
+                    text += f". Evidence: {member['claim']}"
+                lines.append(text)
+            lines.append("")
         for entry in gold:
             key = gold_case_key(attempt, entry)
-            if key is None:
-                continue
             rec = {"issue": key, "alignment_review": "", **records.get(key, {})}
             rec.update(gold_bug=entry["bug"], gold_expected_verdict=expected_verdict(entry))
             records[key] = rec
-            lines += [f"- {key}: {rec['alignment_review'] or 'unreviewed'} (gold: {entry['bug']})"]
+            titles = "; ".join(entry.get("titles") or []) or "(none)"
+            locations = ", ".join(entry.get("locations") or []) or "(none)"
+            lines += [f"## {key}: {rec['alignment_review'] or 'unreviewed'} (gold: {entry['bug']})",
+                      f"- Expected verdict: {rec['gold_expected_verdict'] or '(unspecified)'}",
+                      f"- Description: {entry.get('description') or '(none)'}",
+                      f"- Titles: {titles}", f"- Locations: {locations}", ""]
         lines.append("")
     path = rdir / "grades.jsonl"
     tmp = None
@@ -958,7 +978,7 @@ def compare_pr(home, runs) -> list[dict]:
     representative: a bucket can hold several distinct issues.
 
     Claim runs measure introduced-only precision. Human grades, not triage
-    dispositions, can override precision and detection credit. Recall and exact
+    dispositions, can override precision and reject alignments. Recall and exact
     verdict classification require strong alignment or a measured miss (an
     empty attempt or a human-reviewed missing case). Classification compares
     exact verdict labels, not the acceptance gate's allowed alternatives.
@@ -967,7 +987,6 @@ def compare_pr(home, runs) -> list[dict]:
     rows = []
     for run_id in runs:
         rdir, run = home.load_run(run_id)
-        name, gold = project_gold(home, rdir, run)
         manifest = read_json_or_none(rdir / "packet" / "manifest.json", "the packet manifest")
         vdir = latest_attempt(rdir)
         attempt = vdir.name if vdir is not None else None
@@ -975,13 +994,14 @@ def compare_pr(home, runs) -> list[dict]:
         chain = graded_chain(rdir, attempt)
         friction, friction_untagged = friction_count(rdir, chain)
         is_claim = vst.get("format") == pr_claims.FORMAT
+        name, gold = project_gold(home, rdir, run, require_slug=is_claim)
         spend = run_spend(rdir, manifest, chain, vst if is_claim else None)
         shared = {"run": run_id, "project": name, "mode": run.get("mode"),
                   "head": run.get("head"), "base": run.get("base"), "verify": attempt,
                   "review": chain.get("review"), "friction": friction, "friction_untagged": friction_untagged,
                   **spend}
         if is_claim:
-            records = {g["issue"]: g for g in sheet_records(rdir)}
+            records = {g["issue"]: g for g in sheet_records(rdir, validate_alignment=True)}
             rows.append({**shared, "config": config_label(manifest or {}, vst),
                          **claim_comparison(attempt, vrows, raw, gold, records)})
             continue
