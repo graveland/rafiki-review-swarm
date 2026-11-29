@@ -4,9 +4,12 @@ kind's engine cannot honour (rafiki pkg/presets Validate), even an empty list.
 The stage tests run on fakes that accept anything, so this is the only check
 that a seat file will survive `presets sync`."""
 
+import re
+
 import pytest
 
-from review_swarm.presets import checkout_seats
+from review_swarm.common import PRESETS, PROMPTS, last_json_block, render_prompt
+from review_swarm.presets import checkout_seats, resolved_preset
 
 # Mirrors rafiki pkg/presets Validate. Present-but-empty counts as set there.
 CLAUDE_FORBIDDEN = ("thinking", "tools", "skills", "mcp_servers", "context_files", "system_prompt")
@@ -19,3 +22,49 @@ def test_seat_sets_no_field_its_kind_refuses(name, spec):
     forbidden = {"claude": CLAUDE_FORBIDDEN, "script": SCRIPT_FORBIDDEN}.get(kind, ())
     set_fields = [f for f in forbidden if f in spec and spec[f] not in (None, "")]
     assert not set_fields, f"{name} ({kind}) sets {set_fields}"
+
+
+@pytest.mark.parametrize("filename,name,model,prompt", [
+    ("review-merge.json", "review-merge:merge", "gptapi/gpt-terra-latest", "seat-claim-merge.md"),
+    ("review-lite-verify-gpt.json", "review-lite:verify-gpt", "gptapi/gpt-sol-latest",
+     "seat-claim-verifier.md"),
+    ("review-lite-verify-claude.json", "review-lite:verify-claude", "anthropic/claude-opus-5-5",
+     "seat-claim-verifier.md"),
+])
+def test_claim_seat_is_read_only(filename, name, model, prompt):
+    spec, missing = resolved_preset(PRESETS / filename)
+    assert missing == []
+    assert spec == checkout_seats()[name]
+    assert spec["name"] == name
+    assert spec["kind"] == "fundi"
+    assert spec["model"] == model
+    assert spec.get("provider") in (None, model.split("/", 1)[0])
+    assert spec["tools"] == ["read", "glob", "grep", "ls"]
+    assert spec["mcp_servers"] == ["codescan"]
+    assert spec["skills"] == []
+    assert spec["context_files"] is False
+    assert spec["max_cost"] == 5
+    assert spec["max_depth"] == spec["max_children"] == 0
+    assert spec["append_system_prompt"] == "\n\n".join(
+        (PROMPTS / name).read_text().strip() for name in ("seat-common.md", prompt)
+    )
+
+
+@pytest.mark.parametrize("prompt,fields,keys", [
+    ("task-pr-claim-merge.md", {"buckets": '[{"file": "example.py", "rows": []}]'}, {"claims"}),
+    ("task-pr-claim-verifier.md", {
+        "claim": '{"id": "C99"}',
+        "base_rules": "Comparison enabled.",
+        "severity_rubric": "Severity rules go here.",
+        "quality_rules": "Quality rules go here.",
+    }, {"claim", "verdict", "severity", "trigger", "base", "refutation", "checked"}),
+])
+def test_claim_task_renders_exact_template_variables(prompt, fields, keys):
+    template = (PROMPTS / prompt).read_text()
+    variables = r"\{([a-z_]+)\}"
+    assert set(re.findall(variables, template)) == fields.keys()
+    rendered = render_prompt(prompt, **fields)
+    assert not re.search(variables, rendered)
+    assert all(value in rendered for value in fields.values())
+    assert rendered.count("```json\n") == 1
+    assert last_json_block(rendered).keys() == keys

@@ -1,0 +1,21 @@
+{
+  "name": "review-merge:merge",
+  "description": "groups raw review rows into canonical claims without dropping evidence",
+  "kind": "fundi",
+  "model": "gptapi/gpt-terra-latest",
+  "tools": [
+    "read",
+    "glob",
+    "grep",
+    "ls"
+  ],
+  "skills": [],
+  "mcp_servers": [
+    "codescan"
+  ],
+  "context_files": false,
+  "append_system_prompt": "{{seat-common.md}}\n\n{{seat-claim-merge.md}}",
+  "max_cost": 5,
+  "max_depth": 0,
+  "max_children": 0
+}
