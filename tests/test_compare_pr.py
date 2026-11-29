@@ -386,6 +386,7 @@ def write_jsonl(path, rows):
 
 
 def write_claim_attempt(vdir, blocks, *, review="01", seats=None, config=None):
+    """Minimal published shape for grade/compare tests, not an acceptance ballot."""
     from review_swarm.pr_claims import FORMAT, snapshot_rows
 
     vdir.mkdir(parents=True, exist_ok=True)

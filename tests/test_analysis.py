@@ -126,3 +126,33 @@ def test_grade_preserves_legacy_audit_layout(tmp_path, top_state):
     analysis.grade(home, SimpleNamespace(run=rdir.name, verify="01"))
     record, = analysis.sheet_records(rdir)
     assert record["issue"] == "pkg/a.go:1" and record["findings"][0]["verdict"] == "upheld"
+
+
+@pytest.mark.parametrize("damage", [None, "stats_only", "wrong_review_id", "missing_review_count",
+                                    "wrong_verify_count", "missing_verify_job", "bad_cost", "conflict"])
+def test_fresh_child_spend_reconciles_ledgers_without_double_counting(tmp_path, damage):
+    def write(rel, value):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+
+    write("state.json", {"verify": {"children": 1}})
+    if damage not in {"stats_only", "missing_review_count"}:
+        expected = "lost" if damage == "wrong_review_id" else "review-1"
+        write("review/01/children.json", {"a": {"child_id": expected}})
+    if damage != "missing_review_count":
+        write("review/01/stats.json", {"seats": [{"children": 2}]})
+    write("verify/02/state.json", {
+        "children": {"verify-1": {"job": "merge"}},
+        "jobs": {} if damage == "missing_verify_job" else {"merge": {"child_id": "verify-1"}},
+        "summary": {"children": 2 if damage == "wrong_verify_count" else 1},
+    })
+    write("review/01/a/child.json", {"child_id": "review-1", "cost_usd": 1.25})
+    write("review/01/duplicate/child.json", {"child_id": "review-1", "cost_usd": 9 if damage == "conflict" else 1.25})
+    write("verify/02/merge/child.json", {"child_id": "verify-1", "cost_usd": True if damage == "bad_cost" else 0.5})
+    spend = analysis.fresh_child_spend(tmp_path, {"review": "01", "verify": "02"})
+    assert spend["all_child_count"] == 2
+    assert spend["all_child_dollars"] == (1.75 if damage in {None, "stats_only"} else None)
+    assert spend["all_child_missing_cost"] == (1 if damage == "bad_cost" else 0)
+    if damage not in {None, "stats_only", "bad_cost"}:
+        assert spend["child_ledger_issues"]
