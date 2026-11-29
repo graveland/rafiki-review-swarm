@@ -1225,51 +1225,42 @@ class ClaimJobs:
         job = self.jobs[key]
         task, packet = self.inputs[key]
 
-        def own(cid, delivery):
-            self.live[cid] = key
-            self.children[cid] = {"job": key, "conversation_id": None, "spawned_at": time.time(),
-                                  "delivery": delivery, "collected": False}
-            job.update(status="running", child_id=cid)
-            self.save()
-
         try:
-            cid, sid, _ = self.rk.spawn_seat(
+            cid, _, delivery = self.rk.spawn_seat(
                 child_name(self.run["run_id"], self.vdir.name, key), preset=job["seat"], cwd=self.rdir,
                 packet_files=list(packet), instruction=task, labels={"review/run": self.run["run_id"],
-                    "review/stage": "verify-pr", "review/attempt": self.vdir.name, "review/job": key}, on_spawn=own)
+                    "review/stage": "verify-pr", "review/attempt": self.vdir.name, "review/job": key},
+                lookup_session=False)
         except AtCap:
             return AT_CAP
         except Fail as exc:
-            if job.get("child_id"):
-                # A post-spawn failure is not a dispatch refusal, even if the
-                # lookup's diagnostics look like quota or rate limiting.
-                raise
             reason = str(getattr(exc.__cause__, "reason", "") or "").replace("_", " ")
             status = "unavailable" if _AVAILABILITY.search(f"{exc} {reason}") else "spawn-error"
             self.fail(key, status, str(exc))
             self.save()
-            if status == "spawn-error":
+            if status == "spawn-error" and job["kind"] != "merge":
                 raise
             return None
-        self.children[cid]["conversation_id"] = sid
+        self.live[cid] = key
+        self.children[cid] = {"job": key, "conversation_id": None, "spawned_at": time.time(),
+                              "delivery": delivery, "collected": False}
+        job.update(status="running", child_id=cid)
         self.save()
         return cid
 
-    def stop_owned(self, cid):
-        ch = self.children[cid]
+    def stop_child(self, cid):
         try:
-            self.rk.stop_strict(cid)
+            self.rk.stop(cid, report=True)
         except BaseException as exc:
-            ch.update(ownership_uncertain=True, stop_error=str(exc))
-            with suppress(BaseException):
-                self.save()
+            self.children[cid].update(ownership_uncertain=True, stop_error=str(exc))
             raise
-        del self.live[cid]
-        ch.update(stopped=True, ownership_uncertain=False)
+        finally:
+            del self.live[cid]
 
     def collect(self, cid, info, conv):
         key = self.live[cid]
         job, ch, jdir = self.jobs[key], self.children[cid], self.vdir / key
+        ch["conversation_id"] = info.get("session_id")
         metrics = child_metrics(info, conv, set(self.inputs[key][1]))
         actual = info.get("model")
         spec = self.state["seats"][job["seat"]]
@@ -1304,13 +1295,18 @@ class ClaimJobs:
                         exit_code = getattr(child, "exit_code", None)
             diagnostics = diagnostics.strip()
         unavailable = status == "exited" and not answer.strip() and _AVAILABILITY.search(diagnostics)
-        if status == "exited" and exit_code and not fence and not unavailable:
+        child_error = status == "exited" and exit_code and not fence and not unavailable
+        if child_error:
             error = f"{key}: child exited {exit_code} without an answer: {diagnostics}"
             self.fail(key, "child-error", error)
-            self.save()
-            raise Fail(error)
-        self.stop_owned(cid)
+            if job["kind"] != "merge":
+                self.save()
+                raise Fail(error)
+        self.stop_child(cid)
         ch["collected"] = True
+        if child_error:
+            self.save()
+            return
         if unavailable:
             self.fail(key, "unavailable", diagnostics)
         elif timed_out:
@@ -1341,17 +1337,8 @@ class ClaimJobs:
     def abort(self, cause):
         self.state.update(status="failed", error=f"{type(cause).__name__}: {cause}")
         for cid in list(self.live):
-            # One bounded retry covers a transient cleanup failure. If stop
-            # remains uncertain, leave the child owned and recorded on disk.
-            for _ in range(2):
-                try:
-                    self.stop_owned(cid)
-                except Exception:
-                    continue
-                except BaseException:
-                    break
-                else:
-                    break
+            with suppress(BaseException):
+                self.stop_child(cid)
         for key, job in self.jobs.items():
             if job["status"] in ("queued", "running"):
                 job.update(status="aborted", error=str(cause))
@@ -1385,8 +1372,9 @@ def anonymous_projection(rdir, tree, base):
             return ""
         return value
 
-    def project(row):
-        return {"row_id": row["row_id"], "file": location(row.get("file")),
+    def project(occurrence):
+        row = occurrence["candidate"]
+        return {"row_id": occurrence["row_id"], "file": location(row.get("file")),
                 "line": max(0, pr_review.int_line(row)), **{k: evidence_text(row.get(k)) for k in
                 ("title", "category", "claim", "evidence", "repro", "lens", "concern")}}
 
@@ -1409,34 +1397,37 @@ def merge_prompt_fits(task, window):
 
 
 def merge_attempt(driver, rows, projected, *, base):
-    doc = None if rows else {"claims": []}
-    notes = []
+    canonical, notes = [], []
     if rows:
         task = claim_render("task-pr-claim-merge.md", buckets=prompt_json(pr_claims.file_buckets(projected)))
         task = claim_prompt_tools(driver.rdir, task + "\n\n" + _READ_ONLY)
         spec = driver.state["seats"][MERGER]
         window = spec.get("context_window") or spec.get("window")
         if not merge_prompt_fits(task, window):
-            notes.append(f"merge prompt exceeds the safe input budget for the {window}-token context window")
-        else:
-            key = driver.add("merge", "merge", MERGER, task)
-            driver.run_batch([key])
+            raise Fail(f"merge prompt exceeds the safe input budget for the {window}-token context window")
+        # Singleton summaries also become prompt data; work on a separate copy
+        # with the evidence text from the anonymous projection.
+        merge_rows = [dict(row, candidate={**row["candidate"], **{k: member[k] for k in
+                       ("title", "claim", "evidence")}}) for row, member in zip(rows, projected, strict=True)]
+        for key in ("merge", "merge-try-02"):
+            driver.run_batch([driver.add(key, "merge", MERGER, task)])
             job = driver.jobs[key]
             doc = job.get("vote")
-            if doc is None:
-                notes.append(f"merge did not produce an object: {job.get('error')}")
-    # Singleton summaries are prompt data too. Keep the same occurrence
-    # ordering, but do not derive fallback text from unprojected fields.
-    canonical, problems = pr_claims.merge_claims([
-        dict(row, **{k: member[k] for k in ("title", "claim", "evidence")})
-        for row, member in zip(rows, projected, strict=True)
-    ], doc)
-    notes.extend(problems)
+            if isinstance(doc, dict) and isinstance(doc.get("claims"), list):
+                canonical, notes = pr_claims.merge_claims(merge_rows, doc)
+                if any(not claim["fallback"] for claim in canonical):
+                    break
+                reason = "no valid groups"
+            else:
+                reason = job.get("error") or "response must contain a claims list"
+            driver.friction("merge-failed", f"{key}: {reason}", MERGER)
+        else:
+            raise Fail(f"merge did not produce a usable object after 2 attempts: {reason}")
     by_id = {r["row_id"]: r for r in rows}
     if Counter(m for c in canonical for m in c["members"]) != Counter(r["row_id"] for r in rows):
         raise Fail("merge failed to partition all evidence occurrences exactly once")
     for claim in canonical:
-        rep = by_id[claim["representative"]]
+        rep = by_id[claim["representative"]]["candidate"]
         line = max(0, pr_review.int_line(rep))
         file = rep.get("file") if isinstance(rep.get("file"), str) else ""
         if file and (safe_read_path(driver.rdir / "tree", file) is None or
@@ -1629,17 +1620,18 @@ def run_ballots(driver, canonical, rows, project, location, base, lenses, pool,
     ballots, result = [], []
     driver.state["ballots"] = {}
     for c in canonical:
-        members = [by_id[row_id] for row_id in c["members"]]
+        occurrences = [by_id[row_id] for row_id in c["members"]]
+        members = [row["candidate"] for row in occurrences]
         sources = defaultdict(set)
-        for row in members:
-            names = raising_seats(row)
+        for row in occurrences:
+            names = raising_seats(row["candidate"])
             if not names:
                 sources[""].add("unknown")
             for seat in names:
                 sources[seat].update(provenance(row, seat))
         raisers = {s: next(iter(fs)) if len(fs) == 1 else "unknown" for s, fs in sources.items() if s}
         families = set().union(*sources.values())
-        task = canonical_task(driver.rdir, c, [project(m) for m in members], lenses, base, location)
+        task = canonical_task(driver.rdir, c, [project(m) for m in occurrences], lenses, base, location)
         ballot = ClaimBallot(driver, c["id"], task, pool, raisers, families)
         ballots.append(ballot)
         driver.state["ballots"][c["id"]] = {"sources": {s: sorted(fs) for s, fs in sources.items()},
@@ -1734,7 +1726,7 @@ def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, pa
         def source_families(row, seat):
             if row["row_id"] in refuting_by_occurrence:
                 return {refuting_by_occurrence[row["row_id"]]}
-            return provenance(row, seat)
+            return provenance(row["candidate"], seat)
 
         project, location = anonymous_projection(rdir, tree, base)
         canonical = merge_attempt(driver, rows, [project(r) for r in rows], base=base)

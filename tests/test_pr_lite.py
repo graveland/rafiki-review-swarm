@@ -75,8 +75,8 @@ class LiteFake(FakeRafiki):
         self.events.append(("fork", name, cid, kw["source"]))
         return cid, sid
 
-    def stop(self, child_id):
-        super().stop(child_id)
+    def stop(self, child_id, *, report=False):
+        super().stop(child_id, report=report)
         self.events.append(("stop", child_id))
 
     def child_info(self, child_id):

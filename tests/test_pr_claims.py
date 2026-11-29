@@ -8,14 +8,20 @@ from review_swarm import pr_claims as pc
 
 
 @pytest.mark.parametrize("tier,mode,per_claim,escalate", [("lite", "pr", 1, ["S1"]),
-                                                       ("full", "pr", 2, []),
-                                                       ("full", "delta", 2, [])])
+                                                       ("full", "pr", 2, [])])
 def test_verify_config_defaults(tier, mode, per_claim, escalate):
     assert pc.verify_config({"verify": {}}, tier, mode) == {
         "per_claim": per_claim, "escalate": escalate, "escalate_to": 2,
         "compare_base": True, "cross_family": True,
     }
     assert pc.verify_config({tier: {"verify": {}}}, tier, mode) is not None
+
+
+@pytest.mark.parametrize("tier", ["lite", "full"])
+@pytest.mark.parametrize("block", [{}, {"per_claim": 4}, None])
+def test_delta_stays_on_legacy_path(tier, block):
+    assert pc.verify_config({"verify": block}, tier, "delta") is None
+    assert pc.verify_config({tier: {"verify": block}}, tier, "delta") is None
 
 
 def test_config_is_opt_in_and_overlaid_fieldwise():
@@ -26,8 +32,8 @@ def test_config_is_opt_in_and_overlaid_fieldwise():
     assert pc.verify_config(prd, "lite", "pr") == {
         "per_claim": 4, "escalate_to": 1, "escalate": [], "cross_family": False, "compare_base": False,
     }
-    pc.verify_config(prd, "full", "delta")["escalate"].clear()
-    assert pc.verify_config(prd, "full", "delta")["escalate"] == ["S1", "S3"]
+    pc.verify_config(prd, "full", "pr")["escalate"].clear()
+    assert pc.verify_config(prd, "full", "pr")["escalate"] == ["S1", "S3"]
     lite = {"verify": {}}
     pc.verify_config(lite, "lite", "pr")["escalate"].clear()
     assert pc.verify_config(lite, "lite", "pr")["escalate"] == ["S1"]
@@ -46,7 +52,7 @@ def test_invalid_configs_do_not_enable_verification(block, key, tier_local):
     if tier_local:
         prd = {"full": prd}
     with pytest.raises(ValueError, match=key):
-        pc.verify_config(prd, "full", "delta")
+        pc.verify_config(prd, "full", "pr")
 
 
 def row(file="a.py", **fields):
@@ -65,11 +71,11 @@ def assert_bijection(rows, claims):
 
 def test_snapshot_and_merge_use_occurrences_not_legacy_ids_or_locations():
     a, b, c, d = row("b.py"), row(), row(), row(None, id="another")
-    c["extra_evidence"] = {"citations": ["x:7"]}
+    c.update(extra_evidence={"citations": ["x:7"]}, row_id="R000002", fingerprints=["older"])
     rows = pc.snapshot_rows([a, b, c], [d])
-    assert rows == [{**r, "row_id": f"R{i:06d}"} for i, r in enumerate((a, b, c, d), 1)]
-    assert rows[2]["extra_evidence"] is not c["extra_evidence"]
-    assert pc.file_buckets(rows) == [{"file": "", "rows": [rows[3]]},
+    assert rows == [{"row_id": f"R{i:06d}", "candidate": r} for i, r in enumerate((a, b, c, d), 1)]
+    assert rows[2]["candidate"]["extra_evidence"] is not c["extra_evidence"]
+    assert pc.file_buckets(rows, payload=lambda r: r["candidate"]) == [{"file": "", "rows": [rows[3]]},
                                      {"file": "a.py", "rows": rows[1:3]},
                                      {"file": "b.py", "rows": [rows[0]]}]
     doc = {"claims": [group("R000003", id="C789"),
@@ -79,7 +85,7 @@ def test_snapshot_and_merge_use_occurrences_not_legacy_ids_or_locations():
     assert [c["members"] for c in claims] == [["R000004"], ["R000002", "R000001"], ["R000003"]]
     assert [c["fallback"] for c in claims] == [True, False, False]
     assert claims[1]["representative"] == "R000001"
-    assert claims[0]["file"] == "" and rows[3]["file"] is None
+    assert claims[0]["file"] == "" and rows[3]["candidate"]["file"] is None
     assert any("R000004" in n and "missing" in n for n in notes)
     assert_bijection(rows, claims)
     assert pc.merge_claims(list(reversed(rows)), doc) == (claims, notes)
@@ -88,7 +94,7 @@ def test_snapshot_and_merge_use_occurrences_not_legacy_ids_or_locations():
 
 def test_bucket_order_uses_legacy_id_before_row_id():
     rows = pc.snapshot_rows([row(id="z"), row(id="a"), row(id="a")], [])
-    assert pc.file_buckets(rows)[0]["rows"] == [rows[1], rows[2], rows[0]]
+    assert pc.file_buckets(rows, payload=lambda r: r["candidate"])[0]["rows"] == [rows[1], rows[2], rows[0]]
 
 
 @pytest.mark.parametrize("bad,reason", [
@@ -315,9 +321,16 @@ def test_disk_reader_accepts_empty_and_returns_numeric_order_with_raw_rows(tmp_p
     if count:
         assert [v["fallback"] for v in loaded[:2]] == [False, True]
     assert loaded == [dict(v, fallback=c["fallback"]) for v, c in zip(verdicts, merge["claims"])]
-    assert raw == {r["row_id"]: r for r in merge["rows"]}
+    assert raw == {r["row_id"]: r["candidate"] for r in merge["rows"]}
     assert all("fallback" not in json.loads(line)
                for line in (tmp_path / "verdicts.jsonl").read_text().splitlines())
+
+
+def test_disk_reader_keeps_older_flat_rows(tmp_path):
+    merge, verdicts = disk_fixture(1)
+    merge["rows"] = [dict(row(candidate={"source": "operator"}), row_id="R000001")]
+    persist(tmp_path, merge, verdicts)
+    assert pc.load_claim_rows(tmp_path)[1] == {"R000001": merge["rows"][0]}
 
 
 def test_disk_reader_accepts_matching_optional_fallback(tmp_path):

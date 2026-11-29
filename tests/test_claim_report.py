@@ -30,8 +30,9 @@ def candidate(id, title, severity, raised_by, *, file="src/a.go", line=7, **extr
 
 
 def group(id, members, representative=None, **extra):
-    raw = representative if representative is not None else members[0]
-    return dict(id=id, members=[r["row_id"] for r in members], representative=raw["row_id"],
+    occurrence = representative if representative is not None else members[0]
+    raw = occurrence["candidate"]
+    return dict(id=id, members=[r["row_id"] for r in members], representative=occurrence["row_id"],
                 title=raw["title"], mechanism=raw["claim"], consequence=f"{raw['title']} consequence",
                 file=raw["file"], line=raw["line"], **extra)
 
@@ -191,7 +192,7 @@ def test_triage_and_raw_occurrences_are_lossless_and_deterministic(tmp_path):
     assert "socket &#124; leak / &#35;&#35; forged" in triage
     appendix = section(text, "Appendix: raw rows")
     recovered = [json.loads(raw) for raw in re.findall(r"^```json\n(.*?)\n```$", appendix, re.M | re.S)]
-    assert recovered == rows
+    assert recovered == [r["candidate"] for r in rows]
     assert "### R000007 (C05)\n\n- Merge fallback: yes; original tier: S2" in appendix
 
 
@@ -280,7 +281,8 @@ def test_claim_report_reads_fake_driver_output(tmp_path, fake_rafiki, monkeypatc
     fake = fake_rafiki
     source = driver.PANEL[0]
     originals = [driver.cand("with-source", "known source", raised_by=source),
-                 driver.cand("without-source", "anonymous occurrence", raised_by="")]
+                 dict(driver.cand("without-source", "anonymous occurrence", raised_by=""),
+                      row_id="outside-id", fingerprint="supplied-fingerprint", fingerprints=["old-fingerprint"])]
     _, rdir, run, project = driver.setup_case(tmp_path, fake, originals, [driver.CLAIM],
                                              policy={"per_claim": 3}, verify_claims=True)
     dump(rdir / "packet/manifest.json", {"seats": {source: driver.OPENAI,
@@ -308,6 +310,8 @@ def test_claim_report_reads_fake_driver_output(tmp_path, fake_rafiki, monkeypatc
     dump(rdir / "state.json", {"status": "done"})
     text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
     appendix = section(text, "Appendix: raw rows")
+    assert '"row_id": "outside-id"' in appendix
+    assert '"fingerprint": "supplied-fingerprint"' in appendix and '"old-fingerprint"' in appendix
     known_details, anonymous_details = section(text, "Unproven").split("### C02:")
     assert "Distinct sources: lite-fork (same-family)" in known_details
     assert "family: openai; same-family" in known_details

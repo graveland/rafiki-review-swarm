@@ -36,7 +36,7 @@ def _matches(pattern, value):
 
 def verify_config(prd, tier, mode):
     """Overlay independently validated opt-in blocks for the selected tier."""
-    if mode == "design":
+    if mode in ("design", "delta"):
         return None
     sections = [("verify", prd)]
     tier_section = prd.get(tier)
@@ -72,17 +72,17 @@ def verify_config(prd, tier, mode):
 
 def snapshot_rows(candidates, refutations):
     """Copy each raw occurrence, including rows with identical legacy IDs."""
-    return [dict(deepcopy(row), row_id=f"R{i:06d}")
+    return [{"row_id": f"R{i:06d}", "candidate": deepcopy(row)}
             for i, row in enumerate(chain(candidates, refutations), 1)]
 
 
-def file_buckets(rows):
+def file_buckets(rows, *, payload=lambda row: row):
     """Order raw rows by normalized file key, legacy ID, then occurrence ID."""
     buckets = {}
     for row in rows:
-        buckets.setdefault(str(row.get("file") or ""), []).append(row)
+        buckets.setdefault(str(payload(row).get("file") or ""), []).append(row)
     return [{"file": file, "rows": sorted(buckets[file],
-                                         key=lambda r: (str(r.get("id") or ""), r["row_id"]))}
+                                         key=lambda r: (str(payload(r).get("id") or ""), r["row_id"]))}
             for file in sorted(buckets)]
 
 
@@ -112,9 +112,10 @@ def _claim_problem(claim, known):
 
 
 def _singleton(row):
-    file = row.get("file")
-    line = row.get("line")
-    texts = (str(row[src]) if row.get(src) is not None else "" for src in ("title", "claim", "evidence"))
+    raw = row["candidate"]
+    file = raw.get("file")
+    line = raw.get("line")
+    texts = (str(raw[src]) if raw.get(src) is not None else "" for src in ("title", "claim", "evidence"))
     fields = {dst: text if text.strip() else "Not supplied" for dst, text in zip(_TEXT_FIELDS, texts)}
     return {**fields, "file": file if isinstance(file, str) else "", "line": line if _line(line) else 0,
             "members": [row["row_id"]], "representative": row["row_id"], "fallback": True}
@@ -122,7 +123,8 @@ def _singleton(row):
 
 def merge_claims(rows, doc):
     """Keep only sound membership groups and account for every remaining row."""
-    by_id = {r["row_id"]: r for bucket in file_buckets(rows) for r in bucket["rows"]}
+    by_id = {r["row_id"]: r for bucket in file_buckets(rows, payload=lambda row: row["candidate"])
+             for r in bucket["rows"]}
     order = {row_id: i for i, row_id in enumerate(by_id)}
     known = set(by_id)
     notes = []
@@ -302,7 +304,7 @@ def _claim_order(claim):
 
 
 def load_claim_rows(vdir):
-    """Read a claim-v1 attempt and enrich verdicts with the merge fallback flag."""
+    """Return verdicts with fallback flags, and raw payloads keyed by occurrence ID."""
     vdir = Path(vdir)
     state_path = vdir / "state.json"
     _versioned_object(_decode(_read(state_path), state_path), state_path)
@@ -318,9 +320,11 @@ def load_claim_rows(vdir):
         _require(isinstance(row, dict), where, "row must be an object")
         row_id = row.get("row_id")
         _require(_matches(_ROW_ID, row_id), where, "invalid row_id")
-        _require(isinstance(row.get("id"), str), where, "legacy id must be a string")
+        # Older claim-v1 attempts stored the payload and occurrence ID flat.
+        raw = row if "id" in row else row.get("candidate")
+        _require(isinstance(raw, dict) and isinstance(raw.get("id"), str), where, "legacy id must be a string")
         _require(row_id not in raw_by_row_id, where, f"duplicate row_id {row_id!r}")
-        raw_by_row_id[row_id] = row
+        raw_by_row_id[row_id] = raw
 
     claims = {}
     known = set(raw_by_row_id)

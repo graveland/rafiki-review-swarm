@@ -12,7 +12,6 @@ from rafiki import ConnectError
 
 from review_swarm.common import Fail, last_json_block
 from review_swarm.rafiki_io import Rafiki, answer_with_json, final_answer
-from review_swarm.stages import RATE_LIMIT_RESUME_LABEL
 
 GOOD = 'Findings below.\n```json\n{"findings": []}\n```'
 BAD = 'Findings below.\n```json\n{"findings": [\n```'
@@ -94,33 +93,22 @@ def test_an_unsettled_conversation_stays_none():
     assert final_answer(conv(prompt(), asst(GOOD, tool=True))) is None
 
 
-@pytest.mark.parametrize("code,status,parked,confirmed", [
-    ("not_found", None, False, True),
-    ("failed_precondition", "exited", False, True),
-    ("failed_precondition", "exited", True, False),
-    ("failed_precondition", "running", False, False),
-    ("failed_precondition", None, False, False),
-    ("unavailable", None, False, False),
-])
-def test_strict_stop_requires_terminal_evidence(code, status, parked, confirmed):
-    kill_error = ConnectError(code, "stop refused")
-    lookups = []
+def test_spawn_seat_can_return_child_before_session_lookup():
+    calls = []
 
-    def stop(cid):
-        raise kill_error
+    def spawn(**params):
+        calls.append("spawn")
+        return "child"
 
     def get(cid):
-        lookups.append(cid)
-        if status is None:
-            raise ConnectError("unavailable", "status unavailable")
-        return SimpleNamespace(child_id=cid, session_id=None, status=status, model=None, cost_usd=0,
-                               labels={RATE_LIMIT_RESUME_LABEL: "later"} if parked else {})
+        calls.append(cid)
+        raise ConnectError("unavailable", "lookup failed")
 
-    rk = Rafiki(SimpleNamespace(stop=stop, get=get))
-    if confirmed:
-        rk.stop_strict("child")
-    else:
-        with pytest.raises(Fail, match="stop child") as error:
-            rk.stop_strict("child")
-        assert error.value.__cause__ is kill_error
-    assert lookups == (["child"] if code == "failed_precondition" else [])
+    rk = Rafiki(SimpleNamespace(spawn=spawn, get=get, get_preset=lambda _: {
+        "version": 1, "spec": {"kind": "fundi"}}))
+    args = dict(preset="fixture", cwd=".", packet_files=[], instruction="Review", labels={})
+    assert rk.spawn_seat("fixture", **args, lookup_session=False) == ("child", None, "prefill")
+    assert calls == ["spawn"]
+    with pytest.raises(Fail, match="look up spawned child child"):
+        rk.spawn_seat("fixture", **args)
+    assert calls == ["spawn", "spawn", "child"]

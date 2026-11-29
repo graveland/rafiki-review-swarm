@@ -120,14 +120,14 @@ class Rafiki:
                 raise AtCap(f"spawn {name}: {e}") from e
             raise Fail(f"spawn {name}: {e}") from e
 
-    def spawn_seat(self, name, *, preset, cwd, packet_files, instruction, labels, model=None, on_spawn=None):
+    def spawn_seat(self, name, *, preset, cwd, packet_files, instruction, labels, model=None, lookup_session=True):
         """Spawn a review seat and deliver the packet the way its kind can take
         it. A fundi seat gets the files pre-filled; a claude-kind seat cannot be
         pre-filled, so it gets the same files as a read list at the head of its
         prompt; any other kind is refused as a mistyped seat. The instruction
         rides along with the spawn rather than a later send, so a child is never
-        left idle between the two. If supplied, on_spawn(child_id, delivery)
-        takes ownership before the session lookup. Returns (child_id, session_id, delivery)."""
+        left idle between the two. Returns (child_id, session_id, delivery);
+        lookup_session=False returns immediately with no session ID."""
         kind = seat_kind(self, preset)
         if kind == "claude":
             # claude-kind children cannot be pre-filled: the same packet goes in
@@ -151,8 +151,8 @@ class Rafiki:
             if e.reason == "at_capacity":
                 raise AtCap(f"spawn {name}: {e}") from e
             raise Fail(f"spawn {name}: {e}") from e
-        if on_spawn is not None:
-            on_spawn(cid, delivery)
+        if not lookup_session:
+            return cid, None, delivery
         try:
             return cid, self.c.get(cid).session_id, delivery
         except ConnectError as e:
@@ -213,27 +213,6 @@ class Rafiki:
         except ConnectError as e:
             if not report or e.code in ("not_found", "failed_precondition"):
                 return
-            raise Fail(f"stop {child_id}: {e}") from e
-
-    def stop_strict(self, child_id):
-        """Confirm stop or absence; do not discard ambiguous kill failures."""
-        try:
-            self.c.stop(child_id)
-        except ConnectError as e:
-            if e.code == "not_found":
-                return
-            if e.code == "failed_precondition":
-                # The daemon can refuse to stop a child that has already exited.
-                # Do not assume that every failed precondition means that.
-                from .stages import rate_limit_resume_at
-
-                try:
-                    child = self.child_info(child_id)
-                except ConnectError:
-                    pass
-                else:
-                    if child["status"] == "exited" and not rate_limit_resume_at(child):
-                        return
             raise Fail(f"stop {child_id}: {e}") from e
 
     def result(self, obj):

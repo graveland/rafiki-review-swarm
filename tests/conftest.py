@@ -47,7 +47,7 @@ class FakeRafiki:
                             "prompt_text": prompt_text, "child_id": cid, "session_id": sid})
         return cid, sid
 
-    def spawn_seat(self, name, *, preset, cwd, packet_files, instruction, labels, model=None, on_spawn=None):
+    def spawn_seat(self, name, *, preset, cwd, packet_files, instruction, labels, model=None, lookup_session=True):
         """The PR stages' seat spawn: same bookkeeping, plus the delivery mode
         the seat's kind forces (a claude-kind seat cannot be pre-filled, so it
         reads the packet from the run directory instead)."""
@@ -60,9 +60,7 @@ class FakeRafiki:
                                  "labels": dict(labels or {}), "model": model,
                                  "child_id": cid, "session_id": sid})
         delivery = "read-list" if spec.get("kind") == "claude" else "prefill"
-        if on_spawn is not None:
-            on_spawn(cid, delivery)
-        return cid, sid, delivery
+        return cid, sid if lookup_session else None, delivery
 
     def spawn_fork(self, name, *, preset, source, cwd, prompt, labels):
         """A fork of `source`: recorded with the source it borrows, so a test
@@ -98,6 +96,8 @@ class FakeRafiki:
         """The final answer configured for a child, keyed by a prefix of the
         name it was spawned under (names carry a run- and seat-specific tail)."""
         name = self._children.get(child_id, {}).get("name", "")
+        if name in self.answers:
+            return self.answers[name]
         for prefix in sorted(self.answers):
             if name.startswith(prefix):
                 return self.answers[prefix]
@@ -106,11 +106,8 @@ class FakeRafiki:
     def prompt(self, child_id, text):
         self.prompts.append({"child_id": child_id, "text": text})
 
-    def stop(self, child_id):
+    def stop(self, child_id, *, report=False):
         self.stops.append(child_id)
-
-    def stop_strict(self, child_id):
-        self.stop(child_id)
 
     def result(self, obj):
         self.results.append(obj)

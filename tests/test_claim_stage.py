@@ -126,7 +126,7 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
     assert finish == [rdir]
     assert not (rdir / pr_verify.CLAIM).exists()
     rows, raw = pr_claims.load_claim_rows(vdir)
-    assert raw["R000001"] == dict(one, row_id="R000001")
+    assert raw["R000001"] == one
     assert {r["file"] for r in raw.values()} == {path, "src/bar.go"}
     assert (rows[0]["file"], rows[0]["line"]) == (path, 10)
     assert any(f["kind"] == "merge-location" for f in friction_log(rdir))
@@ -159,37 +159,72 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
             assert "Base comparison enabled" in prompt and "base_tree/" in prompt
 
 
-@pytest.mark.parametrize("merge", ["not JSON", {"claims": [group(1, "R000001", "R000001"),
-                                                         group(2, "R000002")]}])
-def test_invalid_merge_keeps_all_occurrences(tmp_path, fake_rafiki, monkeypatch, merge):
+def test_partially_malformed_merge_keeps_all_occurrences_without_retry(tmp_path, fake_rafiki, monkeypatch):
+    merge = {"claims": [group(1, "R000001", "R000001"), group(2, "R000002")]}
     _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [cand("same", f"issue {i}") for i in range(3)])
     respond(fake_rafiki, monkeypatch, lambda k, _: merge if k == "merge" else vote(k.split("-")[1].upper()))
     vdir, stats = shared(fake_rafiki, rdir, run, project)
     rows, raw = pr_claims.load_claim_rows(vdir)
     assert stats["claims"] == len(raw) == 3
-    assert [r["fallback"] for r in rows] == [True, merge == "not JSON", True]
+    assert [r["fallback"] for r in rows] == [True, False, True]
     assert (vdir / "merge/raw.md").read_text()
+    assert sum(spawn["preset"] == MERGER for spawn in fake_rafiki.seat_spawns) == 1
 
 
-def test_empty_and_context_overflow(tmp_path, fake_rafiki, monkeypatch):
+@pytest.mark.parametrize("recovered", [False, True])
+@pytest.mark.parametrize("broken", ["not JSON", {"claims": {}}, {"claims": []}, {"claims": ["malformed"]},
+                                     "quota", "spawn", "timeout", "exit"])
+def test_merge_retries_once_before_any_vote(tmp_path, fake_rafiki, monkeypatch, broken, recovered):
+    _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [cand("one", "issue")])
+    dispatches = []
+
+    def replies(key, _):
+        dispatches.append(key)
+        if key in ("merge", "merge-try-02"):
+            if recovered and key == "merge-try-02":
+                return {"claims": [group(1, "R000001")]}
+            if broken in ("quota", "spawn"):
+                raise Fail("quota unavailable" if broken == "quota" else "spawn refused")
+            return None if broken in ("timeout", "exit") else broken
+        return vote()
+
+    respond(fake_rafiki, monkeypatch, replies)
+    if broken in ("timeout", "exit"):
+        info = fake_rafiki.child_info
+
+        def failed_child(cid):
+            meta = info(cid)
+            if meta["labels"]["review/job"] in ("merge", "merge-try-02") and not fake_rafiki.answer(cid):
+                meta.update(status="exited" if broken == "exit" else "running", exit_code=1)
+            return meta
+
+        monkeypatch.setattr(fake_rafiki, "child_info", failed_child)
+    vdir = rdir / "verify/01"
+    if recovered:
+        _, stats = shared(fake_rafiki, rdir, run, project, timeout=0)
+        assert stats["introduced"] == 1
+        assert dispatches == ["merge", "merge-try-02", "vote-c01-slot-01-try-01"]
+    else:
+        with pytest.raises(Fail, match="merge did not produce a usable object after 2 attempts"):
+            shared(fake_rafiki, rdir, run, project, timeout=0)
+        assert dispatches == ["merge", "merge-try-02"]
+        assert read(vdir / "state.json")["status"] == "failed"
+        assert not (vdir / "verdicts.jsonl").exists()
+        assert not (vdir / "merge.json").exists()
+
+
+def test_empty_and_context_overflow(tmp_path, fake_rafiki):
     _, rdir, run, project = setup_case(tmp_path, fake_rafiki)
     vdir, stats = shared(fake_rafiki, rdir, run, project)
     assert stats["children"] == 0 and fake_rafiki.seat_spawns == []
     assert pr_claims.load_claim_rows(vdir) == ([], {})
     evidence = {"source": "start " + "code " * 1000 + "end", "model": {"name": "User"}}
     pr_verify.pr_review.write_jsonl(rdir / "review/01/candidates.jsonl", [cand("one", "issue", evidence=evidence)])
-    respond(fake_rafiki, monkeypatch, lambda *_: vote())
     specs = {**SPECS, MERGER: {**OPENAI, "context_window": 100}}
-    vdir, stats = shared(fake_rafiki, rdir, run, project, specs=specs)
-    assert vdir.name == "02" and stats["children"] == 1
-    [spawn] = fake_rafiki.seat_spawns
-    assert spawn["preset"] != MERGER
-    prompt = spawn["instruction"]
-    payload, _ = json.JSONDecoder().raw_decode(prompt[prompt.index("\n{", prompt.index("\n\n")) + 1:])
-    [member] = payload["member_evidence"]
-    assert json.loads(member["evidence"]) == evidence
-    assert payload["consequence"] == member["evidence"]
-    assert "context window" in read(vdir / "merge.json")["notes"][0]
+    with pytest.raises(Fail, match="context window"):
+        shared(fake_rafiki, rdir, run, project, specs=specs)
+    assert not fake_rafiki.seat_spawns
+    assert read(rdir / "verify/02/state.json")["status"] == "failed"
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -354,8 +389,9 @@ def test_abort_stops_live_children_preserves_failure_and_lock(tmp_path, fake_raf
             raise RuntimeError("original failure")
         return info(cid)
 
-    def stop(cid):
-        real_stop(cid)
+    def stop(cid, *, report=False):
+        assert report
+        real_stop(cid, report=report)
         if cid == "c_2":
             raise RuntimeError("cleanup failed")
 
@@ -613,13 +649,17 @@ def test_nested_evidence_survives_as_prompt_data(tmp_path, fake_rafiki, monkeypa
                                        "code": quote, "raised_by": "a domain event"}, False, None]},
                repro=["step 1", {"seat": "12C", "source": "operator console"}],
                category=False, lens=0, concern=None)
-    home, rdir, _, _ = setup_case(tmp_path, fake_rafiki, [row])
+    row.update(row_id="R000002", fingerprint="legacy-fingerprint", fingerprints=["another-fingerprint"])
+    extra = [] if merge_ok else [cand("other", "valid group")]
+    home, rdir, _, _ = setup_case(tmp_path, fake_rafiki, [row, *extra])
     (rdir / "project/tools.md").write_text("Read and search only.")
     respond(fake_rafiki, monkeypatch, lambda k, _: (
-        ({"claims": [group(1, "R000001")]} if merge_ok else "no object") if k == "merge" else vote()))
+        {"claims": [group(1, "R000001" if merge_ok else "R000002")]} if k == "merge"
+        else vote(k.split("-")[1].upper())))
     run_stage(fake_rafiki, home)
     _, raw = pr_claims.load_claim_rows(rdir / "verify/01")
-    assert raw["R000001"] == dict(row, row_id="R000001")
+    assert raw["R000001"] == row
+    assert read(rdir / "verify/01/merge.json")["rows"][0] == {"row_id": "R000001", "candidate": row}
     assert sum(spawn["preset"] == MERGER for spawn in fake_rafiki.seat_spawns) == 1
     assert len(fake_rafiki.seat_spawns) > 1
     for spawn in fake_rafiki.seat_spawns:
@@ -627,7 +667,10 @@ def test_nested_evidence_survives_as_prompt_data(tmp_path, fake_rafiki, monkeypa
         merge = spawn["preset"] == MERGER
         start = prompt.index("\n[" if merge else "\n{", prompt.index("\n\n")) + 1
         doc, _ = json.JSONDecoder().raw_decode(prompt[start:])
-        [member] = doc[0]["rows"] if merge else doc["member_evidence"]
+        members = doc[0]["rows"] if merge else doc["member_evidence"]
+        member = next((m for m in members if m["row_id"] == "R000001"), None)
+        if member is None:
+            continue
         for key in ("title", "claim", "evidence", "repro"):
             assert json.loads(member[key]) == row[key]
         assert (member["category"], member["lens"], member["concern"]) == ("false", "0", "")
@@ -822,13 +865,13 @@ def test_added_slot_and_quota_retry_oppose_first_actual_vote_with_crossing_disab
 
 
 @pytest.mark.parametrize("lookup_fails", [True, False], ids=["lookup-failure", "collect-timeout"])
-@pytest.mark.parametrize("persistent", [False, True], ids=["transient-stop", "unconfirmed-stop"])
-def test_claim_driver_owns_spawn_and_requires_confirmed_stop(
-        tmp_path, fake_rafiki, lookup_fails, persistent):
+@pytest.mark.parametrize("stop_fails", [True, False])
+def test_claim_driver_records_child_before_lookup_and_keeps_uncertain_id(
+        tmp_path, fake_rafiki, lookup_fails, stop_fails):
     _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [cand("a", "issue")])
     state_path = rdir / "verify/01/state.json"
     lookup_error = ConnectError("unavailable", "quota lookup unavailable", reason="at_capacity")
-    stop_error = ConnectError("failed_precondition", "kill not confirmed")
+    stop_error = ConnectError("unavailable", "kill not confirmed")
 
     class SDK:
         get_preset = staticmethod(fake_rafiki.get_preset)
@@ -867,28 +910,36 @@ def test_claim_driver_owns_spawn_and_requires_confirmed_stop(
         def stop(self, cid):
             if cid != "merge":
                 self.vote_stops += 1
-                if persistent or self.vote_stops == 1:
+                if stop_fails:
                     raise stop_error
             self.live.remove(cid)
 
     sdk = SDK()
     rk = Rafiki(sdk)
-    with pytest.raises(Fail, match="look up spawned child" if lookup_fails else "stop vote-") as error:
+    if lookup_fails:
+        with pytest.raises(ConnectError) as error:
+            shared(rk, rdir, run, project, timeout=0)
+        assert error.value is lookup_error
+    elif stop_fails:
+        with pytest.raises(Fail, match="stop vote-") as error:
+            shared(rk, rdir, run, project, timeout=0)
+        assert error.value.__cause__ is stop_error
+    else:
         shared(rk, rdir, run, project, timeout=0)
-    assert error.value.__cause__ is (lookup_error if lookup_fails else stop_error)
     assert sdk.spawned == ["merge", "vote-c01-slot-01-try-01"]
     cid = sdk.spawned[-1]
     st = read(state_path)
-    assert st["status"] == "failed" and str(error.value) in st["error"]
+    failed = lookup_fails or stop_fails
+    assert st["status"] == ("failed" if failed else "done")
+    if lookup_fails:
+        assert str(lookup_error) in st["error"]
     assert st["children"]["merge"]["collected"]
+    assert st["jobs"][cid]["child_id"] == cid
     child = st["children"][cid]
-    assert not child["collected"] and child["ownership_uncertain"] is persistent
-    assert child.get("stopped", False) is not persistent
-    assert child["stop_error"] == f"stop {cid}: {stop_error}"
-    assert not (state_path.parent / "verdicts.jsonl").exists()
-    assert sdk.live == ({cid} if persistent else set())
-    if persistent:
-        # Simulate operator recovery once Kill works again, using the saved ID.
-        persistent = False
-        rk.stop_strict(st["jobs"][cid]["child_id"])
-    assert not sdk.live
+    assert child["collected"] is not failed
+    assert child.get("ownership_uncertain", False) is stop_fails
+    if stop_fails:
+        assert child["stop_error"] == f"stop {cid}: {stop_error}"
+    assert (state_path.parent / "verdicts.jsonl").exists() is not failed
+    assert sdk.vote_stops == 1
+    assert sdk.live == ({cid} if stop_fails else set())
