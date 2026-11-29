@@ -12,6 +12,7 @@ from . import pr_claims, pr_state
 from .common import Fail
 from .runs import run_cwd
 from .stages import validate_map
+from .tree_paths import resolve_regular_file
 
 # Counterfactual pricing (USD per token). BATCH is OpenRouter's :batch variant of
 # the one model the pilot uses; FW_* is a Fireworks B300 dedicated deployment
@@ -152,9 +153,11 @@ def tree_text(tree):
     if key not in _TREE_TEXT:
         parts = []
         for p in tree.rglob("*"):
-            if p.is_file() and p.stat().st_size < 2_000_000:
+            path = resolve_regular_file(tree, p.relative_to(tree))
+            if path is not None:
                 try:
-                    parts.append(p.read_text())
+                    if path.stat().st_size < 2_000_000:
+                        parts.append(path.read_text())
                 except (UnicodeDecodeError, OSError):
                     pass
         _TREE_TEXT[key] = "\n".join(parts)
@@ -167,8 +170,8 @@ def hallucination_checks(tree, f):
     SOMEWHERE in the tree (evidence routinely quotes callers in other files,
     so only a fragment found nowhere counts as invented). Whitespace is
     collapsed on both sides; fragments shorter than 8 chars are ignored."""
-    path = tree / str(f.get("file", "")).removeprefix("./")
-    if not path.is_file():
+    path = resolve_regular_file(tree, str(f.get("file", "")))
+    if path is None:
         return {"file_missing": True}
     n = path.read_text(errors="replace").count("\n") + 1
     out = {"line_out_of_range": not (1 <= int(f.get("line") or 0) <= n)}

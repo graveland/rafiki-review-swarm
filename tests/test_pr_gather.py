@@ -879,6 +879,55 @@ def test_a_glob_path_never_reaches_files_txt_or_the_gather_prefill(run_dir):
     assert any("app/[ref]/page.tsx" in n and "'*?[{' is a glob" in n for n in notes), notes
 
 
+def test_escaping_files_never_enter_gather_prefill_or_packet(run_dir, monkeypatch):
+    tree = run_dir.rdir / "tree"
+    outside = tree.with_name("tree-neighbor")
+    outside.mkdir()
+    secret = outside / "fixture.py"
+    secret.write_text("outside_fixture()\n")
+    (tree / "changed-link.py").symlink_to("../tree-neighbor/fixture.py")
+    (tree / "external-dir").symlink_to(outside, target_is_directory=True)
+    (tree / "safe-link.py").symlink_to("src/a.py")
+    (tree / "changed-link.py:1-1").write_text("ambiguous_fixture()\n")
+    (tree / "line\ntree").mkdir()
+    (tree / "line\ntree" / "changed-link.py").write_text("multiline_fixture()\n")
+
+    run_path = run_dir.rdir / "run.json"
+    doc = json.loads(run_path.read_text())
+    doc["files_changed"] += ["changed-link.py", "external-dir/fixture.py", "safe-link.py",
+                             "changed-link.py:1-1", "line\ntree/changed-link.py"]
+    run_path.write_text(json.dumps(doc))
+    answer = {"context": [
+        {"path": "changed-link.py", "start": 1, "end": 1},
+        {"path": "external-dir/fixture.py"},
+        {"path": "../tree-neighbor/fixture.py"},
+        {"path": "changed-link.py:1-1"},
+        {"path": "line\ntree/changed-link.py"},
+        {"path": "safe-link.py", "start": 1, "end": 1},
+    ]}
+    run_dir.rk.answers["gather-"] = f"```json\n{json.dumps(answer)}\n```"
+
+    original_open = type(secret).open
+
+    def guard_open(path, *args, **kwargs):
+        assert path.resolve() != secret.resolve(), f"outside fixture opened via {path}"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(secret), "open", guard_open)
+    manifest = build(run_dir)
+    (spawn,) = run_dir.rk.seat_spawns
+    assert spawn["packet_files"] == ["packet/intent.md", "packet/diff.patch",
+                                     "tree/src/a.py", "tree/src/b.py", "tree/safe-link.py"]
+    expected = FILES_TXT[:7] + ["tree/safe-link.py", "tree/safe-link.py:1-1"]
+    assert (run_dir.rdir / "packet" / "files.txt").read_text().splitlines() == expected
+    assert [e["path"] for e in manifest["entries"]] == expected
+    for entry in manifest["entries"][-2:]:
+        assert entry["bytes"] == len(b"a = 2\n")
+    for entry in ("tree/changed-link.py:1-1", "tree/external-dir/fixture.py",
+                  "tree/../tree-neighbor/fixture.py"):
+        with pytest.raises(Fail, match="not a regular file inside"):
+            pr_gather.entry_size(run_dir.rdir, entry)
+
 def test_a_glob_path_the_gather_seat_picked_is_excluded_and_recorded(run_dir):
     run_dir.rk.answers["gather-"] = (
         '```json\n{"context": [{"path": "src/a.py", "start": 1, "end": 1},'

@@ -24,6 +24,7 @@ from .common import (
 from .rafiki_io import answer_with_json, prefill_read
 from .runs import with_tools
 from .stages import wait_settled
+from .tree_paths import resolve_regular_file
 
 GATHER_TIMEOUT = 1200       # one seat, one answer
 CONTEXT_BUDGET_TOKENS = 20_000   # what the gather seat may spend on context ranges
@@ -575,11 +576,22 @@ def range_line(entry):
     return f"tree/{path}"
 
 
+def admits_tree_entry(tree, path, entry):
+    # files.txt is split into stripped lines and prefill parses range suffixes.
+    # Do not admit a filename that turns into a different path in delivery.
+    return (entry.splitlines() == [entry] and entry == entry.strip()
+            and prefill_read(entry)["path"] == f"tree/{path}"
+            and resolve_regular_file(tree, path) is not None)
+
+
 def entry_size(rdir, entry):
     """(bytes, tokens) for one packet entry, measured on exactly what the seat is
     told to read: the same `path`/`path:a-b` syntax rafiki_io parses."""
     spec = prefill_read(entry)
-    f = rdir / spec["path"]
+    prefix, _, relative = spec["path"].partition("/")
+    f = resolve_regular_file(rdir / prefix, relative) if prefix in ("tree", "packet") else None
+    if f is None:
+        raise Fail(f"packet entry {entry!r}: not a regular file inside its packet or tree root")
     try:
         raw = f.read_bytes()
     except OSError as e:
@@ -750,6 +762,7 @@ def build_packet(rk, home, rdir, *, lens_generic, model=None):
     # diverge: such a path never reaches files.txt. A file the head tree does
     # not have cannot be pre-filled either (the deletion itself is in the diff),
     # and .review/ is this tool's config, not the change under review.
+    tree = rdir / "tree"
     changed = []
     for p in run["files_changed"]:
         if is_review_config(p):
@@ -771,10 +784,10 @@ def build_packet(rk, home, rdir, *, lens_generic, model=None):
                                                     f"the whole file is left out of the packet, its change "
                                                     f"is in packet/diff.patch"})
             continue
-        if (rdir / "tree" / p).is_file():
-            changed.append(p)
-    gather_files = ["packet/intent.md"] + (["packet/diff.patch"] if mode in ("pr", "delta") else []) \
-        + [f"tree/{p}" for p in changed]
+        entry = f"tree/{p}"
+        if admits_tree_entry(tree, p, entry):
+            changed.append(entry)
+    gather_files = ["packet/intent.md"] + (["packet/diff.patch"] if mode in ("pr", "delta") else []) + changed
     instruction = with_tools(rdir, render_prompt(
         "task-pr-gather.md", intent=intent,
         changed_files="\n".join(run["files_changed"]) or "(no changed files in this run)",
@@ -806,7 +819,7 @@ def build_packet(rk, home, rdir, *, lens_generic, model=None):
     if mode == "delta":
         entries.append("packet/prior.json")
     entries.append("packet/lenses.json")
-    entries += [f"tree/{p}" for p in changed]
+    entries += changed
     for c in context["context"]:
         line = range_line(c)
         # The .review/ exclusion is checked on the context entry's own
@@ -821,7 +834,7 @@ def build_packet(rk, home, rdir, *, lens_generic, model=None):
                                                     f"the pre-fill reader and a literal path to a seat that "
                                                     f"reads the list; left out of the packet"})
             continue
-        if (rdir / path).is_file():
+        if admits_tree_entry(tree, c["path"], line):
             entries.append(line)
         else:
             # The gather seat's own context choice, dropped: friction, so a
@@ -829,14 +842,13 @@ def build_packet(rk, home, rdir, *, lens_generic, model=None):
             pr_state.append_friction(rdir, {"seat": seat, "kind": "packet-drop",
                                             "note": f"context {line} is not in the frozen tree; "
                                                     f"left out of the packet"})
-    # This list is the byte-identical prefix every review seat shares; nothing
-    # else may reorder it.
-    (packet / "files.txt").write_text("\n".join(entries) + "\n")
-
     sized = []
     for e in entries:
         n, tokens = entry_size(rdir, e)
         sized.append({"path": e, "bytes": n, "tokens": tokens})
+    # This list is the byte-identical prefix every review seat shares; nothing
+    # else may reorder it.
+    (packet / "files.txt").write_text("\n".join(entries) + "\n")
     manifest = {
         "entries": sized,
         "total_tokens": sum(s["tokens"] for s in sized),

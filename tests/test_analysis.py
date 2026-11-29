@@ -36,6 +36,34 @@ def test_a_missing_file_is_still_a_hallucination(tmp_path):
         "file_missing": True}
 
 
+def test_quote_check_reads_safe_links_but_never_opens_outside_fixtures(tmp_path, monkeypatch):
+    t = tree(tmp_path / "tree")
+    outside = tmp_path / "tree-neighbor"
+    outside.mkdir()
+    secret = outside / "fixture.py"
+    secret.write_text("outside_fixture()\n")
+    (t / "src" / "a.py").write_text("inside_fixture()\n")
+    (t / "safe.py").symlink_to("src/a.py")
+    (t / "outside.py").symlink_to(secret)
+    (t / "external-dir").symlink_to(outside, target_is_directory=True)
+    (t / "missing.py").symlink_to("not-here.py")
+    (t / "loop.py").symlink_to("loop.py")
+
+    original_open = type(secret).open
+
+    def guard_open(path, *args, **kwargs):
+        assert path.resolve() != secret.resolve(), f"outside fixture opened via {path}"
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(secret), "open", guard_open)
+    for path in ("outside.py", "external-dir/fixture.py", "../tree-neighbor/fixture.py",
+                 str(secret), "missing.py", "loop.py", "src"):
+        assert analysis.hallucination_checks(t, {"file": path, "line": 1}) == {"file_missing": True}
+    assert analysis.hallucination_checks(t, {
+        "file": "safe.py", "line": 1, "evidence": "`inside_fixture()` then `outside_fixture()`",
+    }) == {"line_out_of_range": False, "quotes": 2, "quotes_found": 1}
+    assert "outside_fixture()" not in analysis.tree_text(t)
+
 def test_set_disposition_creates_the_sheet_and_records_the_outcome(tmp_path):
     rec = analysis.set_disposition(tmp_path, "src/a.py:0", "need-info", "waiting on the PVC decision")
     assert rec == {"issue": "src/a.py:0", "disposition": "need-info", "note": "waiting on the PVC decision"}
