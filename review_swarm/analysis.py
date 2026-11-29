@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from . import pr_claims
+from . import pr_claims, pr_state
 from .common import Fail
 from .runs import run_cwd
 from .stages import validate_map
@@ -1005,6 +1005,17 @@ def grade_claims(home, rdir, run, attempts):
     print(f"grade in: {rdir / 'grades.jsonl'}   (readable: {rdir / 'grades.md'})")
 
 
+def require_complete_lite(rdir, vst):
+    """A finished verify attempt is not a completed lite run."""
+    state_path = rdir / "state.json"
+    if not state_path.exists():
+        return
+    status = pr_state.load_state(rdir).get("status")
+    if status in ("lite-running", "lite-failed") or (vst.get("stage") == "lite" and status != "done"):
+        raise Fail(f"run {rdir.name}: top-level status is {status!r}, not done; "
+                   "lite is incomplete, and any verify artifacts are retained for inspection")
+
+
 def compare_pr(home, runs) -> list[dict]:
     """One row per PR run, sorted by run id: the configuration it ran under, its
     recall and precision against the project's gold set, what it cost and what
@@ -1032,6 +1043,7 @@ def compare_pr(home, runs) -> list[dict]:
         vdir = latest_attempt(rdir)
         attempt = vdir.name if vdir is not None else None
         vst, vrows, raw = read_verify_attempt(vdir) if vdir is not None else ({}, [], {})
+        require_complete_lite(rdir, vst)
         chain = graded_chain(rdir, attempt)
         friction, friction_untagged = friction_count(rdir, chain)
         is_claim = vst.get("format") == pr_claims.FORMAT

@@ -11,8 +11,10 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from review_swarm import cli, pr_state
-from review_swarm.common import PACKAGE, render_prompt
+import pytest
+
+from review_swarm import cli, pr_lite, pr_state
+from review_swarm.common import Fail, PACKAGE, render_prompt
 from review_swarm.runs import Home
 
 MY_FILES = [Path(cli.__file__), PACKAGE / "prompts" / "task-pr-gather.md",
@@ -199,6 +201,56 @@ def test_launch_lite_resolves_opt_in_and_legacy_panel_grants(tmp_path):
         cli.launch(target, home, args)
     assert len(launched) == 3
     assert all(row["max_children"] == 6 and row["args"][-4:] == args.stage_args[1:] for row in launched)
+
+
+@pytest.mark.parametrize("max_children", [None, 12])
+def test_launch_rejects_invalid_lite_policy_before_contacting_daemon(tmp_path, max_children):
+    home, rdir = make_run(tmp_path, estimate())
+    path = rdir / "project/pr.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"lite": {"gather": "s:g", "panel": ["s:a"],
+                                         "verify": {"compare_base": "yes"}}}))
+    target = SimpleNamespace(client=lambda: pytest.fail("invalid policy reached the daemon"))
+    args = SimpleNamespace(stage_args=["--", "lite", rdir.name], max_children=max_children,
+                           max_cost=None, repo="test")
+    with pytest.raises(Fail, match=r"lite\.verify\.compare_base"):
+        cli.launch(target, home, args)
+
+
+@pytest.mark.parametrize(("status", "marker"), [("gathering", "lite.lock"), ("lite-running", None)])
+def test_pr_abort_refuses_each_lite_live_marker(tmp_path, capsys, status, marker):
+    home, rdir = make_run(tmp_path, estimate(), status=status)
+    before = (rdir / "state.json").read_bytes()
+    if marker:
+        (rdir / marker).write_text('{"pid": 42}')
+    assert cli.swarm_main(["--home", str(home.path), "--data", str(home.data), "pr", "abort", rdir.name]) == 1
+    text = capsys.readouterr().err
+    assert "a lite is live" in text and (marker or status) in text
+    assert (rdir / "state.json").read_bytes() == before
+    assert (rdir / pr_lite.CLAIM).exists() == bool(marker)
+
+
+def test_pr_abort_holds_lite_claim_until_status_is_saved(tmp_path, monkeypatch):
+    home, rdir = make_run(tmp_path, estimate(), status="gathering")
+    _, run = home.load_run(rdir.name)
+    save = pr_state.save_state
+    raced = []
+
+    def save_with_lite_start(directory, state):
+        assert directory == rdir and state["status"] == "aborted"
+        assert pr_state.load_state(rdir)["status"] == "gathering"
+        with pytest.raises(Fail, match=r"lite\.lock"):
+            pr_lite.claim_lite(rdir, run)
+        raced.append(True)
+        save(directory, state)
+
+    monkeypatch.setattr(pr_state, "save_state", save_with_lite_start)
+    assert cli.swarm_main(["--home", str(home.path), "--data", str(home.data), "pr", "abort", rdir.name]) == 0
+    assert raced == [True]
+    with pytest.raises(Fail, match="is aborted"):
+        pr_lite.claim_lite(rdir, run)
+    assert pr_state.load_state(rdir)["status"] == "aborted"
+    assert not (rdir / pr_lite.CLAIM).exists()
 
 
 def test_claim_lite_cli_help_distinguishes_the_stages_and_triage_key(tmp_path, capsys):

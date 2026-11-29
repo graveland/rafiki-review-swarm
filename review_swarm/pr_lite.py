@@ -11,8 +11,8 @@ cell over the whole change with every focus on its checklist, and is the
 panel's control against what the pack never read. Opted-in PRs use fresh claim
 merge and verification children; design and legacy PRs use a consolidator.
 
-The run layout is the full pipeline's, so `pr_report` and `compare-pr` read a
-lite run unchanged: packet/ (intent, diff, threads, lenses, manifest),
+Completed lite runs use the full pipeline's layout for `pr_report` and
+`compare-pr`: packet/ (intent, diff, threads, lenses, manifest),
 review/NN/ (one dir per cell, candidates.jsonl, checklist.jsonl) and verify/NN/
 (verdicts.jsonl, claims.jsonl, state.json naming `stage: lite`).
 
@@ -340,18 +340,25 @@ def verdict_rows(clusters, votes, seat):
 # --- the stage ------------------------------------------------------------------
 
 
-def claim_lite(rdir, run):
-    """Take the run for a lite review (O_EXCL), then check and move its status
-    under the claim. A fresh run is `gathering`; lite builds its own packet, so
-    a run another stage has gathered is refused rather than reviewed twice."""
+def acquire_lite(rdir, run, *, stage=STAGE):
+    """Serialize lite ownership and abort's status write on the same claim."""
     path = rdir / CLAIM
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
-        raise Fail(f"run {run['run_id']}: a lite review is already in progress; if that process is gone, "
+        raise Fail(f"run {run['run_id']}: {path} is held by lite or pr abort; if that process is gone, "
                    f"remove {path}") from None
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps({"stage": STAGE, "pid": os.getpid(), "at": now_iso()}, sort_keys=True) + "\n")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps({"stage": stage, "pid": os.getpid(), "at": now_iso()}, sort_keys=True) + "\n")
+    except BaseException:
+        release_lite(rdir)
+        raise
+
+
+def claim_lite(rdir, run):
+    """Lite builds its own packet, so claim only a fresh run."""
+    acquire_lite(rdir, run)
     try:
         state = pr_state.load_state(rdir)
         if state.get("status") != "gathering":
@@ -432,9 +439,10 @@ def stage_lite(rk, home, args):
         try:
             friction(rdir, "", "stage-error", f"lite {run['run_id']}: {e}")
             st = pr_state.load_state(rdir)
-            st["status"] = "lite-failed"
-            st["lite_error"] = {"at": now_iso(), "error": str(e), "type": type(e).__name__}
-            pr_state.save_state(rdir, st)
+            if st.get("status") == "lite-running":
+                st["status"] = "lite-failed"
+                st["lite_error"] = {"at": now_iso(), "error": str(e), "type": type(e).__name__}
+                pr_state.save_state(rdir, st)
         except Fail as e2:
             print(f"lite: could not record the failure: {e2}")
         raise
@@ -731,6 +739,8 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
           + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
 
     st = pr_state.load_state(rdir)
+    if st.get("status") != "lite-running":
+        raise Fail(f"run {run['run_id']}: cannot finish lite from status {st.get('status')!r}")
     st.update(status="done", verify=summary,
               lite={"review": adir.name, "verify": vdir.name, "cells": len(records),
                     "candidates": len(pooled["findings"]), "pack_tokens": pack, "pack_budget_tokens": budget})

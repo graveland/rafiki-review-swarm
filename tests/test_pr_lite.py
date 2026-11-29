@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from review_swarm import analysis, pr_claims, pr_gather, pr_lite, pr_report, pr_runs, pr_state, pr_verify
+from review_swarm import analysis, cli, pr_claims, pr_gather, pr_lite, pr_report, pr_runs, pr_state, pr_verify
 from review_swarm.common import Fail
 from tests.conftest import FakeRafiki
 from tests.test_claim_stage import group, read, vote
@@ -451,11 +451,11 @@ def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite,
     monkeypatch.setattr(rk, "child_info", info)
     real_spawn = rk.spawn_seat
     statuses, peaks = [], []
-    attempted_separate_verify = False
+    refused_mutators = False
     verification_cids = set()
 
     def spawn(name, **kw):
-        nonlocal attempted_separate_verify
+        nonlocal refused_mutators
         if not (key := kw["labels"].get("review/job")):
             return real_spawn(name, **kw)
         assert rdir / "tree" != kw["cwd"] and kw["cwd"] == rdir
@@ -463,11 +463,17 @@ def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite,
         assert "DELIVERY: SHARED PACK" not in kw["instruction"]
         assert (rdir / pr_lite.CLAIM).is_file() and not (rdir / pr_verify.CLAIM).exists()
         assert pr_state.load_state(rdir)["status"] == "lite-running"
-        if not attempted_separate_verify:
-            assert set(rk._children) <= set(rk.stops)
+        if not refused_mutators and key.startswith("vote-"):
+            args = SimpleNamespace(run=lite.run["run_id"])
+            before = (rdir / "state.json").read_bytes()
+            assert cli.swarm_main(["--home", str(lite.home.path), "--data", str(lite.home.data),
+                                   "pr", "abort", args.run]) == 1
+            with pytest.raises(Fail, match=r"lite\.lock"):
+                pr_lite.stage_lite(rk, lite.home, args)
             with pytest.raises(Fail, match="lite-running"):
-                pr_verify.stage_verify_pr(rk, lite.home, SimpleNamespace(run=lite.run["run_id"]))
-            attempted_separate_verify = True
+                pr_verify.stage_verify_pr(rk, lite.home, args)
+            assert (rdir / "state.json").read_bytes() == before
+            refused_mutators = True
         if key == "merge":
             assert "Checklist finding" in kw["instruction"]
             answer = {"claims": [dict(group(1, "R000001", "R000003", "R000004"), file="src/a.py", line=1),
@@ -504,12 +510,14 @@ def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite,
     monkeypatch.setattr(pr_state, "save_state", save)
     # Two fork cells and one independent cell raise findings; the two fork cells are one source.
     out = run_stage(lite, focus=["general", "always-lens"], parallel=2)
-    assert statuses == ["lite-running", "done"] and max(peaks) == 2
+    assert refused_mutators and statuses == ["lite-running", "done"] and max(peaks) == 2
     assert set(rk._children) == set(rk.stops) and not (rdir / pr_lite.CLAIM).exists()
     assert [p.name for p in (rdir / "verify").iterdir()] == ["01"]
     assert out["candidates"] == 4 and out["introduced"] == 2 and out["claim_findings"] == 1, (
         (rdir / "verify/01/verdicts.jsonl").read_text())
-    assert len(cfg_reads) == len(set(cfg_reads)) == 6 and LITE["consolidate"] not in cfg_reads
+    # The second lite call performs route preflight, but cannot claim or spawn.
+    assert len(set(cfg_reads[:6])) == 6 and cfg_reads[6:] == cfg_reads[:6]
+    assert LITE["consolidate"] not in cfg_reads
     manifest = read(rdir / "packet/manifest.json")
     assert manifest["pack_budget_tokens"] == int(200_000 * pr_lite.PACK_FRACTION)
     assert manifest["verify"]["escalate_to"] == 2
@@ -593,7 +601,64 @@ def test_claim_lite_verify_unwind_cleans_children_without_done(claim_lite, monke
     assert not (rdir / "verify/01/verdicts.jsonl").exists()
 
 
-@pytest.mark.parametrize("error", ["policy", "base", "preset", "route"])
+@pytest.mark.parametrize("failure", ["bad metrics", "late stop", "out-of-band abort"])
+def test_completed_verify_survives_incomplete_lite(claim_lite, monkeypatch, failure):
+    lite, _, _ = claim_lite
+    rk, rdir = lite.rk, lite.rdir
+    stop = pr_lite.StopWatch(rk)
+    monkeypatch.setattr(pr_lite, "StopWatch", lambda _: stop)
+    original_spawn = rk.spawn_seat
+    original_stats = pr_lite.lite_stats
+    artifacts = {}
+
+    def spawn(name, **kw):
+        key = kw["labels"].get("review/job")
+        if key == "merge":
+            answer = {"claims": [group(1, "R000001", "R000002")]}
+        elif key and key.startswith("vote-"):
+            answer = vote()
+        else:
+            return original_spawn(name, **kw)
+        rk.answers[name] = "```json\n" + json.dumps(answer) + "\n```"
+        return original_spawn(name, **kw)
+
+    def stats(adir, vdir, *args):
+        assert pr_state.load_state(rdir)["status"] == "lite-running"
+        assert (rdir / pr_lite.CLAIM).exists()
+        assert read(vdir / "state.json")["status"] == "done"
+        # The two readers still select the published artifact, not an older one.
+        assert analysis.latest_attempt(rdir) == pr_report.latest_attempt(rdir / "verify", "verify") == vdir
+        for path in (vdir / "state.json", vdir / "verdicts.jsonl", vdir / "claims.jsonl"):
+            artifacts[path] = path.read_bytes()
+        if failure == "bad metrics":
+            next(vdir.rglob("child.json")).write_text("[]")
+        summary = original_stats(adir, vdir, *args)
+        if failure == "late stop":
+            stop.stopped.set()
+        elif failure == "out-of-band abort":
+            pr_state.save_state(rdir, {"status": "aborted"})
+        return summary
+
+    monkeypatch.setattr(rk, "spawn_seat", spawn)
+    monkeypatch.setattr(pr_lite, "lite_stats", stats)
+    match = {"bad metrics": "child metrics must be an object", "late stop": "stop requested",
+             "out-of-band abort": "cannot finish lite from status 'aborted'"}[failure]
+    with pytest.raises(Fail, match=match):
+        run_stage(lite, focus=["general"])
+    assert set(rk.stops) == set(rk._children)
+    assert not (rdir / pr_lite.CLAIM).exists()
+    status = "aborted" if failure == "out-of-band abort" else "lite-failed"
+    assert pr_state.load_state(rdir)["status"] == status
+    report = rdir.parent / "incomplete-report.md"
+    with pytest.raises(Fail, match=f"{status}.*lite is incomplete"):
+        pr_report.write_report(rdir, report)
+    assert not report.exists()
+    with pytest.raises(Fail, match=f"{status}.*lite is incomplete"):
+        analysis.compare_pr(lite.home, [lite.run["run_id"]])
+    assert len(artifacts) == 3 and all(path.read_bytes() == data for path, data in artifacts.items())
+
+
+@pytest.mark.parametrize("error", ["policy", "base", "preset", "route", "gather routing spec", "panel alias"])
 def test_claim_lite_validates_before_gather(claim_lite, error):
     from shutil import rmtree
 
@@ -609,7 +674,10 @@ def test_claim_lite_validates_before_gather(claim_lite, error):
         del lite.rk.presets[GPT]
         match = GPT
     else:
-        lite.rk.presets[GPT]["model"] = "vendor/routed-model"
+        seat, model = {"route": (GPT, "vendor/routed-model"),
+                       "gather routing spec": (LITE["gather"], "gptapi/gather[prefer=direct]"),
+                       "panel alias": (LITE["panel"][0], "claude-opus-5-5")}[error]
+        lite.rk.presets[seat] = {**lite.rk.presets[seat], "model": model}
         match = "expected a direct"
     with pytest.raises(Fail, match=match):
         run_stage(lite)

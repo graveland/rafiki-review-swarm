@@ -304,6 +304,8 @@ def test_claim_report_reads_fake_driver_output(tmp_path, fake_rafiki, monkeypatc
     assert state["ballots"]["C01"]["sources"] == {source: ["openai"]}
     assert state["ballots"]["C02"]["sources"] == {"": ["unknown"]}
     assert (anonymous_row["file"], anonymous_row["line"]) == ("src/foo.go", 10)
+    # The shared driver only publishes the attempt; represent lite finalizing it.
+    dump(rdir / "state.json", {"status": "done"})
     text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
     appendix = section(text, "Appendix: raw rows")
     known_details, anonymous_details = section(text, "Unproven").split("### C02:")

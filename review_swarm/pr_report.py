@@ -34,7 +34,7 @@ import os
 from pathlib import Path
 import re
 
-from . import pr_claims, pr_verify
+from . import analysis, pr_claims, pr_verify
 from .common import Fail
 from .runs import Home
 
@@ -669,6 +669,7 @@ def write_report(rdir: Path, out: Path) -> Path:
     vstate = load_json(state_path, "verify state") if state_path.exists() else {}
     if not isinstance(vstate, dict):
         raise Fail(f"{state_path}: expected an object")
+    analysis.require_complete_lite(rdir, vstate)
     if "format" not in vstate:
         lines = legacy_report(rdir, run, vdir, vstate)
     elif vstate["format"] == pr_claims.FORMAT:

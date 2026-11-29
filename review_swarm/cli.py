@@ -369,19 +369,21 @@ def pr_abort(home, args):
     rdir, run = home.load_run(args.run)
     state = pr_state.load_state(rdir)
     abortable(rdir, run, state)
-    # Read the state again as late as possible and change only `status`. A stage
-    # that saved a section of state.json between the read above and this save
-    # keeps it, and the check is repeated on the fresh dict because the whole
-    # point is to act on the state as it is at the moment of writing.
-    fresh = pr_state.load_state(rdir)
-    abortable(rdir, run, fresh)
-    was = fresh.get("status")
-    fresh["status"] = "aborted"
-    pr_state.save_state(rdir, fresh)
+    # Hold the same claim as lite through the fresh check and save. A check
+    # alone would let lite start after the check but before the abort write.
+    pr_lite.acquire_lite(rdir, run, stage="abort")
+    try:
+        fresh = pr_state.load_state(rdir)
+        abortable(rdir, run, fresh, holds_lite_claim=True)
+        was = fresh.get("status")
+        fresh["status"] = "aborted"
+        pr_state.save_state(rdir, fresh)
+    finally:
+        pr_lite.release_lite(rdir)
     print(f"run {run['run_id']}: aborted (was {was})")
 
 
-def abortable(rdir, run, state):
+def abortable(rdir, run, state, *, holds_lite_claim=False):
     """Refuse to abort a run a stage is working on, or one that has finished.
 
     A live stage holds the whole state dict it read when it started and saves it
@@ -390,25 +392,27 @@ def abortable(rdir, run, state):
     while its children keep spending. Naming the stage, and where its children
     are, is what lets the operator stop that stage first instead.
     """
-    live = live_stage(rdir, state)
+    live = live_stage(rdir, state, holds_lite_claim=holds_lite_claim)
     if live:
         raise Fail(f"run {run['run_id']}: {live}, so an abort now would be overwritten when that stage "
-                   f"saves the status it read at its start. Stop its children first (`rafiki stop <cid>`; "
-                   f"the ids are in the attempt's children.json) or wait for it to finish. A marker left "
-                   f"by a process that is gone can be removed and the abort retried")
+                   f"saves the status it read at its start. Stop the run's children first "
+                   f"(`review-swarm stop {run['run_id']}`) or wait for it to finish. A marker left "
+                   f"by a process that is gone needs investigation before retrying")
     if state.get("status") == "done":
         # A done run is the record its attempts and its report point at: rewriting
         # its status would be editing a finished run.
         raise Fail(f"run {run['run_id']} is done; a finished run is not edited")
 
 
-def live_stage(rdir, state):
+def live_stage(rdir, state, *, holds_lite_claim=False):
     """The stage live on this run, as a phrase for the refusal, or None. Both the
     claim file and the state marker are checked: the marker is what a process that
     died between the two leaves behind, and the file is what a stage holds before
     its first save."""
     for stage, name in (("gather", pr_gather.CLAIM), ("review", pr_review.CLAIM),
-                        ("verify", pr_verify.CLAIM)):
+                        ("verify", pr_verify.CLAIM), ("lite", pr_lite.CLAIM)):
+        if stage == "lite" and holds_lite_claim:
+            continue
         f = rdir / name
         if f.exists():
             return f"a {stage} is live ({f.name}: {claim_who(f)})"
@@ -416,6 +420,8 @@ def live_stage(rdir, state):
         m = state.get(key)
         if isinstance(m, dict):
             return f"a {stage} is live (state.json {key}: pid {m.get('pid')}, at {m.get('at')})"
+    if state.get("status") == "lite-running":
+        return "a lite is live (state.json status: lite-running)"
     return None
 
 
@@ -598,12 +604,12 @@ def launch(target, home, args):
     # The stage keeps --parallel workers in flight; without a grant the daemon's
     # default live-children cap would refuse the rest of every batch.
     max_children = args.max_children or max(getattr(parsed, "parallel", stages.FIND_CAP), getattr(parsed, "mappers", 0))
-    if parsed.stage == "lite" and not args.max_children:
-        # Lite runs its independent cells (one per claude-kind panel seat) beside
-        # --parallel fork cells. Kinds are only known to the daemon, so every
-        # panel seat is counted as independent: a grant too large is harmless, one
-        # too small refuses a spawn mid-run.
-        max_children = parsed.parallel + len(pr_lite.lite_config(rdir, run.get("mode"))["panel"]) + 1
+    if parsed.stage == "lite":
+        cfg = pr_lite.lite_config(rdir, run.get("mode"))
+        if not args.max_children:
+            # Kinds are only known to the daemon. Count every panel seat as
+            # independent, running beside --parallel fork cells and the gatherer.
+            max_children = parsed.parallel + len(cfg["panel"]) + 1
     rk = target.client()
     cid = rk.spawn_script(f"review-{parsed.stage}-{parsed.run}", cwd=home.data, repo=args.repo, script="review",
                           args=["--data", str(home.data)] + rest, max_cost=args.max_cost, max_children=max_children,

@@ -236,6 +236,8 @@ def test_fake_lite_driver_outputs_feed_compare_and_coverage(tmp_path, fake_rafik
 
     respond(fake_rafiki, monkeypatch, replies)
     vdir, _ = shared(fake_rafiki, rdir, run, project)
+    # The shared driver only publishes the attempt; represent lite finalizing it.
+    write_json(rdir / "state.json", {"status": "done"})
     [row] = analysis.compare_pr(home, [run["run_id"]])
     assert row["raw_rows"] == row["distinct_claims"] == 2
     assert row["precision"] == row["recall"] == 1 and row["verdict_counts"]["not-real"] == 1

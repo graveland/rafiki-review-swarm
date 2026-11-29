@@ -128,14 +128,22 @@ verdict. It can still refute a claim on head evidence or leave it unproven.
 refutations are included as raw findings.
 
 Lite uses `review-merge:merge`, `review-lite:verify-claude` and
-`review-lite:verify-gpt` in fresh children. Use direct GPT (`gpt/`, `gptapi/`)
-and direct Claude (`anthropic/`) model routes. An active daemon quota parking
-label keeps a child in its slot; terminal provider unavailability can trigger a
-retry on another eligible seat. A weaker retry is marked as a family fallback.
+`review-lite:verify-gpt` in fresh children. Once opted in, every lite seat,
+including the gatherer and panel, must use a direct GPT (`gpt/`, `gptapi/`) or
+Claude (`anthropic/`) model route without a routing spec. Claude-kind seats
+require `anthropic/`. An active daemon quota parking label keeps a child in its
+slot; terminal provider unavailability can trigger a retry on another eligible
+seat. A weaker retry is marked as a family fallback.
 Same-family means actual source overlap, whether or not there was a retry.
 Required slots that cannot be filled may leave the claim `unproven`.
 Checks are instructed to read frozen evidence and not execute code. This is not
 a filesystem sandbox or a guarantee that the evidence cannot reveal its author.
+
+`pr abort` refuses while lite holds its lock or has status `lite-running`.
+To stop a live lite run, use `review-swarm stop <run-id>` without `--stage` so
+it includes the verification workers. If finalization fails or stops after
+verification, the completed verify artifacts stay on disk, but `report` and
+`compare-pr` refuse to treat the incomplete lite run as done.
 
 The report headline counts only `introduced` claims of verified S1 or S2.
 Raised severity is retained separately, and every raw occurrence (`R000001`,

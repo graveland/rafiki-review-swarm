@@ -236,9 +236,11 @@ the last moment it was parked on a rate limit. A claude seat whose turn dies of 
 Anthropic 429 is resumed by the daemon when the window resets (the child row
 carries `rafiki/rate-limit-resume-at` until then), so the stage waits for it,
 keeps its `--parallel` slot, and never stops it: stopping it would cancel the
-resume and record an empty answer. A terminal availability failure is different from parking: the claim checker can
-try an eligible unused seat and records fallback and any loss of family
-separation. A small pool can leave required slots unanswered.
+resume and record an empty answer. A seat the daemon gives up on (three resumes
+in a row with no success) loses the label and times out normally. A terminal
+availability failure is different from parking: the claim checker can try an
+eligible unused seat and records fallback and any loss of family separation.
+A small pool can leave required slots unanswered.
 
 ### A whole repository
 
