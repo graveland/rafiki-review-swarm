@@ -181,3 +181,37 @@ def test_every_spawning_stage_takes_parallel_with_the_stage_default():
     for stage in ("find", "verify", "review", "verify-pr"):
         assert ap.parse_args(["--home", "/h", "--data", "/d", stage, "r1"]).parallel == stages.FIND_CAP
         assert ap.parse_args(["--home", "/h", "--data", "/d", stage, "r1", "--parallel", "40"]).parallel == 40
+
+
+def test_launch_lite_resolves_opt_in_and_legacy_panel_grants(tmp_path):
+    home, rdir = make_run(tmp_path, estimate())
+    path = rdir / "project/pr.json"
+    path.parent.mkdir()
+    base = {"gather": "s:g", "panel": ["s:a", "s:b"]}
+    launched = []
+    target = SimpleNamespace(kind="fake", profile=None,
+                             client=lambda: SimpleNamespace(spawn_script=lambda *a, **kw: launched.append(kw)))
+    args = SimpleNamespace(stage_args=["--", "lite", rdir.name, "--parallel", "3"],
+                           max_children=None, max_cost=None, repo="test")
+    for config in ({"lite": base, "verify": {}}, {"lite": {**base, "verify": {}}},
+                   {"lite": {**base, "consolidate": "s:c"}}):
+        path.write_text(json.dumps(config))
+        cli.launch(target, home, args)
+    assert len(launched) == 3
+    assert all(row["max_children"] == 6 and row["args"][-4:] == args.stage_args[1:] for row in launched)
+
+
+def test_claim_lite_cli_help_distinguishes_the_stages_and_triage_key(tmp_path, capsys):
+    from pytest import raises
+
+    parser = cli.stage_parser("review")
+    for stage, terms in (("lite", ("opt-in claims", "legacy consolidation", "fresh claim workers")),
+                         ("verify-pr", ("full-tier claim verification", "legacy cluster verification"))):
+        with raises(SystemExit, match="0"):
+            parser.parse_args([stage, "--help"])
+        text = " ".join(capsys.readouterr().out.split())
+        assert all(term in text for term in terms)
+    with raises(SystemExit, match="0"):
+        cli.swarm_main(["--home", str(tmp_path), "pr", "dispose", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "verify/NN/C01" in text and "not a calibration grade" in text

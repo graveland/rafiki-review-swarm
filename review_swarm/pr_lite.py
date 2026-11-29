@@ -1,5 +1,5 @@
 # review-swarm: the lite PR stage - one gatherer, a panel that forks its
-# transcript, one consolidator; gather -> review -> verify in a single stage
+# transcript, and verification in a single stage
 """The lite tier reviews a PR with one exploration instead of one per seat.
 
 A gatherer reads the change and what decides it into its own conversation. Each
@@ -8,13 +8,13 @@ focus (`general`, the whole-change panel task, plus every lens the run
 resolves), so the pack is paid for once and every cell pays roughly its own
 answer turns. A claude-kind seat cannot be forked to: it gets one independent
 cell over the whole change with every focus on its checklist, and is the
-panel's control against what the pack never read. One consolidator then
-annotates every pooled finding; nothing is dropped.
+panel's control against what the pack never read. Opted-in PRs use fresh claim
+merge and verification children; design and legacy PRs use a consolidator.
 
 The run layout is the full pipeline's, so `pr_report` and `compare-pr` read a
 lite run unchanged: packet/ (intent, diff, threads, lenses, manifest),
 review/NN/ (one dir per cell, candidates.jsonl, checklist.jsonl) and verify/NN/
-(verdicts.jsonl, an empty claims.jsonl, state.json naming `stage: lite`).
+(verdicts.jsonl, claims.jsonl, state.json naming `stage: lite`).
 
 Concurrency is what `max_children` bounds (the daemon counts live, non-exited
 descendants), so every child is stopped as soon as it is collected and the
@@ -30,10 +30,9 @@ import os
 import threading
 import time
 
-from . import pr_gather, pr_review, pr_state, pr_verify
+from . import pr_claims, pr_gather, pr_review, pr_state, pr_verify
 from .analysis import hallucination_checks
-from .common import LENSES, AtCap, Fail, last_json_block, now_iso, render_prompt
-from .presets import live_seat, seat_kind
+from .common import LENSES, AtCap, Fail, fanout, last_json_block, now_iso, render_prompt
 from .rafiki_io import answer_with_json, final_answer
 from .runs import next_attempt, run_cwd, with_tools
 from .stages import AT_CAP, child_metrics, settled
@@ -60,32 +59,42 @@ CONSOLIDATE_RESERVE_TOKENS = 40_000
 FALLBACK_PACK_TOKENS = 100_000
 INDEPENDENT_FILES = {"pr": ["packet/intent.md", "packet/diff.patch"], "design": ["packet/intent.md"]}
 MODES = ("pr", "design")
-_WINDOW_KEYS = ("context_window",)
 
 
 # --- configuration --------------------------------------------------------------
 
 
-def lite_config(rdir):
-    """The run's lite seats from project/pr.json: {"gather", "panel", "consolidate"}.
-    Validated whole before anything spawns: a missing seat would otherwise
-    surface as a spawn failure after the gatherer has been paid for."""
+def lite_config(rdir, mode):
+    """Resolve the run's lite seats and optional claim policy before spawning."""
     f = rdir / "project" / "pr.json"
     doc = pr_review.read_json(f, "the run's seat config (start the run again)")
+    if not isinstance(doc, dict):
+        raise Fail(f"{f}: expected a configuration object")
+    try:
+        policy = pr_claims.verify_config(doc, STAGE, mode)
+    except ValueError as e:
+        raise Fail(f"{f}: {e}") from e
     cfg = doc.get("lite")
     if not isinstance(cfg, dict):
-        raise Fail(f"{f}: no `lite` section; name its gather, panel and consolidate seats")
+        raise Fail(f"{f}: no `lite` section; name its gather and panel seats")
     gather, consolidate, panel = cfg.get("gather"), cfg.get("consolidate"), cfg.get("panel")
     if not isinstance(gather, str) or not gather:
         raise Fail(f"{f}: lite.gather must name a seat")
-    if not isinstance(consolidate, str) or not consolidate:
+    if policy is None and (not isinstance(consolidate, str) or not consolidate):
         raise Fail(f"{f}: lite.consolidate must name a seat")
     if not isinstance(panel, list) or not panel or not all(isinstance(p, str) and p for p in panel):
         raise Fail(f"{f}: lite.panel must be a non-empty list of seat names")
     if len(set(panel)) != len(panel):
         raise Fail(f"{f}: lite.panel lists a seat twice; a seat is one column of cells")
-    return {"gather": gather, "panel": list(panel), "consolidate": consolidate,
-            "lens_dir": doc.get("lens_dir")}
+    out = {"gather": gather, "panel": list(panel), "verify": policy, "lens_dir": doc.get("lens_dir")}
+    if policy is None:
+        out["consolidate"] = consolidate
+    else:
+        fanout(doc, str(f))  # The shared attempt reads the same checklist setting.
+        reserved = {pr_verify.MERGER, *pr_verify.LITE_VERIFIERS}
+        if overlap := reserved.intersection([gather, *panel]):
+            raise Fail(f"{f}: reserved verification presets cannot gather or review: {', '.join(sorted(overlap))}")
+    return out
 
 
 def strip_route(model):
@@ -112,18 +121,16 @@ def seat_specs(rk, cfg):
     """{seat: {kind, model, window, version}} read live, once, for every seat the
     stage will spawn. Kind is seat policy and decides delivery; it is read here,
     never assumed, so a preset edit between runs takes effect on the next run."""
+    claim_mode = cfg["verify"] is not None
+    names = [cfg["gather"], *cfg["panel"]]
+    names += [pr_verify.MERGER, *pr_verify.LITE_VERIFIERS] if claim_mode else [cfg["consolidate"]]
+    out = pr_gather.seat_presets(rk, {}, selected=names, claim_verify=claim_mode)
     windows = model_windows(rk)
-    out = {}
-    for name in dict.fromkeys([cfg["gather"], *cfg["panel"], cfg["consolidate"]]):
-        kind = seat_kind(rk, name)  # Fails when the preset is missing
-        live = live_seat(rk, name)
-        spec = (live.get("spec") or live) if isinstance(live, dict) else live
-        get = spec.get if isinstance(spec, dict) else lambda k, s=spec: getattr(s, k, None)
-        model = get("model")
-        win = get("context_window")
-        out[name] = {"kind": kind, "model": model,
-                     "window": win if isinstance(win, int) and win > 0 else windows.get(strip_route(model)),
-                     "version": live.get("version") if isinstance(live, dict) else getattr(live, "version", None)}
+    for spec in out.values():
+        window = spec["context_window"]
+        if type(window) is not int or window <= 0:
+            window = windows.get(strip_route(spec["model"]))
+        spec.update(window=window, context_window=window)
     if out[cfg["gather"]]["kind"] != "fundi":
         raise Fail(f"lite.gather {cfg['gather']} is kind {out[cfg['gather']]['kind']}; the gatherer is "
                    f"forked from, which needs a fundi conversation")
@@ -178,9 +185,16 @@ def plan_cells(panel, specs, focuses):
 def required_children(cells, parallel):
     """The live-children grant the stage needs: every independent cell runs from
     the start, the gatherer alongside them, then at most `parallel` fork cells at
-    once, and the consolidator alone at the end."""
+    once. Final verification runs only after the panel has settled."""
     independent = sum(1 for c in cells if c["delivery"] == "independent")
     return independent + max(1, parallel)
+
+
+def pack_consumers(specs, cfg, cells):
+    consumers = {c["seat"] for c in cells if c["delivery"] == "fork"}
+    if (seat := cfg.get("consolidate")) and specs[seat]["kind"] == "fundi":
+        consumers.add(seat)
+    return consumers
 
 
 def pack_budget(specs, cfg, cells):
@@ -189,14 +203,12 @@ def pack_budget(specs, cfg, cells):
     fork the pack, the consolidator's charged for its findings reserve. A seat
     whose window nothing reports is left out of the minimum (and recorded by the
     caller); with no window known at all the fallback budget applies."""
-    consumers = {c["seat"] for c in cells if c["delivery"] == "fork"}
-    if specs[cfg["consolidate"]]["kind"] == "fundi":
-        consumers.add(cfg["consolidate"])
+    consolidator = cfg.get("consolidate")
     usable = {}
-    for seat in sorted(consumers):
+    for seat in sorted(pack_consumers(specs, cfg, cells)):
         win = specs[seat]["window"]
         if win:
-            usable[seat] = win - (CONSOLIDATE_RESERVE_TOKENS if seat == cfg["consolidate"] else 0)
+            usable[seat] = win - (CONSOLIDATE_RESERVE_TOKENS if seat == consolidator else 0)
     if not usable:
         return FALLBACK_PACK_TOKENS, usable
     return int(min(usable.values()) * PACK_FRACTION), usable
@@ -350,7 +362,6 @@ def claim_lite(rdir, run):
     except BaseException:
         release_lite(rdir)
         raise
-    return state
 
 
 def release_lite(rdir):
@@ -400,18 +411,24 @@ def stage_lite(rk, home, args):
     mode = run.get("mode")
     if mode not in MODES:
         raise Fail(f"lite reviews {' and '.join(MODES)} runs; this run is {mode!r} (use the full pipeline)")
-    cfg = lite_config(rdir)
+    cfg = lite_config(rdir, mode)
+    if cfg["verify"] is not None:
+        pr_verify.frozen_root(rdir, run, "tree")
+        pr_gather.frozen_claim_base(rdir, run, cfg["verify"])
     specs = seat_specs(rk, cfg)
     parallel = max(1, int(getattr(args, "parallel", DEFAULT_PARALLEL) or DEFAULT_PARALLEL))
     timeout = int(getattr(args, "timeout", DEFAULT_TIMEOUT) or DEFAULT_TIMEOUT)
 
-    state = claim_lite(rdir, run)
+    claim_lite(rdir, run)
     spawned = {}
     try:
-        result = _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawned)
+        result = _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned)
     except BaseException as e:
         for cid in spawned.values():
-            rk.stop(cid)
+            try:
+                rk.stop(cid)
+            except Exception as stop_error:
+                print(f"lite: could not stop {cid}: {stop_error}")
         try:
             friction(rdir, "", "stage-error", f"lite {run['run_id']}: {e}")
             st = pr_state.load_state(rdir)
@@ -426,7 +443,7 @@ def stage_lite(rk, home, args):
     return result
 
 
-def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawned):
+def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
     started = time.time()
     phases = {}  # name -> (start, end), wall clock; per-child metrics cannot show overlap
     stop = StopWatch(rk)
@@ -437,13 +454,13 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawne
 
     need = required_children(cells.values(), parallel)
     budget, usable = pack_budget(specs, cfg, cells.values())
-    for seat, s in specs.items():
-        if s["kind"] == "fundi" and seat != cfg["gather"] and not s["window"]:
+    adir = next_attempt(rdir / "review")
+    pr_state.friction_attempt(adir.name)
+    for seat in sorted(pack_consumers(specs, cfg, cells.values())):
+        if not specs[seat]["window"]:
             friction(rdir, seat, "context-window",
                      "no context window reported; the pack is not checked against this seat")
 
-    adir = next_attempt(rdir / "review")
-    pr_state.friction_attempt(adir.name)
     tree = run_cwd(run)
     labels_base = {"review/run": run["run_id"], "review/stage": STAGE, "review/attempt": adir.name}
     manifest = {"mode": run["mode"], "stage": STAGE, "target": run["target"], "base": run.get("base"),
@@ -453,6 +470,8 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawne
                               "version": s["version"]} for n, s in specs.items()},
                 "cells": {k: {"seat": c["seat"], "delivery": c["delivery"], "focus": c["focus"]}
                           for k, c in cells.items()}}
+    if cfg["verify"] is not None:
+        manifest["verify"] = cfg["verify"]
     write_manifest(rdir, manifest)
     print(f"lite {adir.name}: {len(cells)} cells over {len(focuses)} focuses, pack budget {budget} tokens, "
           f"needs max_children {need}")
@@ -685,19 +704,58 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawne
     pr_review.write_jsonl(adir / "candidates.jsonl", pooled["findings"])
     pr_review.write_jsonl(adir / "checklist.jsonl", pooled["checklist"])
 
-    # Phase 4: one consolidator over the clustered findings.
+    delivery_of = {c["seat"]: c["delivery"] for c in cells.values()}
+    seat_of = {k: c["seat"] for k, c in cells.items()}
+    seat_of.update({w["key"]: s for s, w in warms.items()})
+    seat_of["gather"] = gather_seat
+    if (resolved_policy := cfg["verify"]) is not None:
+        verify_started = time.time()
+        vdir, summary = pr_verify.run_claim_attempt(
+            rk, rdir, run, adir, tier="lite", cfg=resolved_policy, seats=specs, delivery_of=delivery_of,
+            parallel=parallel, timeout=timeout, check_stop=stop.check)
+        phases["merge_verify"] = (verify_started, time.time())
+        counts = {v: summary[v] for v in (*pr_claims.VOTE_VERDICTS, "contested")}
+        counts.update({k: summary[k] for k in ("claims", "checklist_claims", "raw_rows", "claim_findings")})
+        outcome = f"{summary['claims']} canonical claims from {summary['raw_rows']} rows"
+    else:
+        vdir, summary, counts = legacy_attempt(
+            rk, rdir, run, adir, tree, cfg, specs, gcid if gather_ok else None, pooled["findings"],
+            delivery_of, usable, pack, timeout, labels_base, spawned, stop, phases)
+        seat_of["consolidate"] = cfg["consolidate"]
+        outcome = f"{len(pooled['findings'])} findings in {summary['clusters']} buckets"
+
+    stats = lite_stats(adir, vdir, specs, seat_of, delivery_of, phases, started)
+    (adir / "stats.json").write_text(json.dumps(stats, indent=1, sort_keys=True) + "\n")
+    print(stats_table(adir.name, stats))
+    print(f"lite: {len(records)} cells answered, {outcome}; "
+          + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+
+    st = pr_state.load_state(rdir)
+    st.update(status="done", verify=summary,
+              lite={"review": adir.name, "verify": vdir.name, "cells": len(records),
+                    "candidates": len(pooled["findings"]), "pack_tokens": pack, "pack_budget_tokens": budget})
+    result = {"stage": STAGE, "run": run["run_id"], "review": adir.name, "verify": vdir.name,
+              "cells": len(records), "candidates": len(pooled["findings"]), "pack_tokens": pack, **counts,
+              "stats": stats_summary(stats)}
+    stop.check()
+    pr_state.save_state(rdir, st)
+    return result
+
+
+def legacy_attempt(rk, rdir, run, adir, tree, cfg, specs, source, findings, delivery_of, usable, pack, timeout,
+                   labels_base, spawned, stop, phases):
+    """Consolidate the pooled findings for design and legacy PR runs."""
     vdir = next_attempt(rdir / "verify")
     notes = []
-    candidates = [pr_verify.normalize(f, notes) for f in pooled["findings"]]
+    candidates = [pr_verify.normalize(f, notes) for f in findings]
     pr_verify.record_line_notes(rdir, notes)
     clusters = pr_verify.cluster(candidates)
-    delivery_of = {c["seat"]: c["delivery"] for c in cells.values()}
     cseat = cfg["consolidate"]
     votes = {}
     if clusters:
         stop.check()
         consolidate_started = time.time()
-        votes = consolidate(rk, rdir, run, vdir, tree, cseat, specs, gcid if gather_ok else None,
+        votes = consolidate(rk, rdir, run, vdir, tree, cseat, specs, source,
                             consolidation_input(clusters, tree, delivery_of), usable, pack, timeout,
                             {**labels_base, "review/seat": cseat, "review/cell": "consolidate"}, spawned)
         phases["consolidate"] = (consolidate_started, time.time())
@@ -712,25 +770,9 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, state, spawne
         {"stage": STAGE, "source": str((adir / "candidates.jsonl").relative_to(rdir)), "review": adir.name,
          "consolidator": cseat, "delivery": delivery_of}, indent=1, sort_keys=True) + "\n")
 
-    seat_of = {k: c["seat"] for k, c in cells.items()}
-    seat_of.update({w["key"]: s for s, w in warms.items()})
-    seat_of.update({"gather": cfg["gather"], "consolidate": cseat})
-    stats = lite_stats(adir, vdir, specs, seat_of, delivery_of, phases, started)
-    (adir / "stats.json").write_text(json.dumps(stats, indent=1, sort_keys=True) + "\n")
-    print(stats_table(adir.name, stats))
-
-    st = pr_state.load_state(rdir)
-    st["status"] = "done"
-    st["lite"] = {"review": adir.name, "verify": vdir.name, "cells": len(records), "candidates": len(candidates),
-                  "pack_tokens": pack, "pack_budget_tokens": budget}
-    st["verify"] = {"attempt": vdir.name, "review": adir.name, "claims": 0, "clusters": len(rows),
-                    "members": sum(len(r["members"]) for r in rows), **counts}
-    pr_state.save_state(rdir, st)
-    print(f"lite: {len(records)} cells answered, {len(candidates)} findings in {len(rows)} buckets; "
-          + ", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
-    return {"stage": STAGE, "run": run["run_id"], "review": adir.name, "verify": vdir.name,
-            "cells": len(records), "candidates": len(candidates), "pack_tokens": pack, **counts,
-            "stats": stats_summary(stats)}
+    summary = {"attempt": vdir.name, "review": adir.name, "claims": 0, "clusters": len(rows),
+               "members": sum(len(r["members"]) for r in rows), **counts}
+    return vdir, summary, counts
 
 
 def _num(v):
@@ -745,22 +787,30 @@ def lite_stats(adir, vdir, specs, seat_of, delivery_of, phases, started):
     `cache_pct` is cache reads over uncached input plus cache reads, and a seat
     that writes its cache (a claude seat's own turns) reads higher than its
     provider's own hit rate."""
-    paths = sorted(adir.glob("*/child.json")) + sorted(vdir.glob("consolidate/child.json"))
+    jobs = pr_verify.optional_object(vdir / "state.json").get("jobs", {})
+    paths = [(p, False) for p in sorted(adir.glob("*/child.json"))]
+    paths += [(p, True) for p in sorted(vdir.rglob("child.json"))]
     seats = {}
-    for p in paths:
-        try:
-            m = json.loads(p.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        # The stage knows which seat each child directory is; a child's preset
-        # label is only the fallback for a directory it did not name.
-        seat = str(seat_of.get(p.parent.name) or m.get("preset") or p.parent.name)
-        role = "consolidate" if p.parent.name == "consolidate" else "gather" if p.parent.name == "gather" else "cell"
+    for p, verifying in paths:
+        m = pr_review.read_json(p, "child metrics")
+        if not isinstance(m, dict):
+            raise Fail(f"{p}: child metrics must be an object")
+        key = p.parent.name
+        if verifying:
+            job = jobs.get(p.relative_to(vdir).parent.as_posix(), {})
+            role = job.get("kind") or ("consolidate" if key == "consolidate" else "verify")
+            seat = job.get("seat") or m.get("preset") or seat_of.get(key) or key
+            delivery = m.get("delivery") or "-"
+        else:
+            seat = seat_of.get(key) or m.get("preset") or key
+            role = "gather" if key == "gather" else "warm" if m.get("delivery") == "warm" else "cell"
+            delivery = delivery_of.get(seat, "-") if role != "gather" else "-"
         row = seats.setdefault(seat, {
-            "seat": seat, "model": (specs.get(seat) or {}).get("model") or m.get("model"),
-            "delivery": "-" if role != "cell" else delivery_of.get(seat, "-"),
+            "seat": seat, "model": m.get("model") or (specs.get(seat) or {}).get("model"),
+            "delivery": delivery, "roles": {},
             "children": 0, "turns": 0, "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0,
             "tokens_unreported": 0, "cost_usd": 0.0, "cost_unreported": 0, "wall_s": []})
+        row["roles"][role] = row["roles"].get(role, 0) + 1
         row["children"] += 1
         row["turns"] += int(m.get("model_turns") or 0)
         if _num(m.get("input_tokens")) is None:
@@ -775,6 +825,7 @@ def lite_stats(adir, vdir, specs, seat_of, delivery_of, phases, started):
             row["cost_usd"] += m["cost_usd"]
         if _num(m.get("wall_s")) is not None:
             row["wall_s"].append(m["wall_s"])
+    cost = sum(r["cost_usd"] for r in seats.values())
     for row in seats.values():
         prompt = row["input_tokens"] + row["cache_read_tokens"]
         row["cache_pct"] = round(100 * row["cache_read_tokens"] / prompt) if prompt else None
@@ -786,8 +837,9 @@ def lite_stats(adir, vdir, specs, seat_of, delivery_of, phases, started):
     return {
         "wall_s": round(time.time() - started, 1),
         "phases_s": {k: round(e - s, 1) for k, (s, e) in phases.items()},
-        "cost_usd": round(sum(r["cost_usd"] for r in seats.values()), 4),
+        "cost_usd": round(cost, 4),
         "cost_unreported": sum(r["cost_unreported"] for r in seats.values()),
+        "tokens_unreported": sum(r["tokens_unreported"] for r in seats.values()),
         "cache_pct": round(100 * sum(r["cache_read_tokens"] for r in seats.values()) / prompt) if prompt else None,
         "seats": [seats[k] for k in sorted(seats)],
     }
@@ -826,7 +878,8 @@ def stats_summary(stats):
     """The part of the stats that rides the stage's result: small enough for
     the result cap whatever the panel size, the full record is stats.json."""
     return {"wall_s": stats["wall_s"], "phases_s": stats["phases_s"], "cost_usd": stats["cost_usd"],
-            "cost_unreported": stats["cost_unreported"], "cache_pct": stats["cache_pct"],
+            "cost_unreported": stats["cost_unreported"], "tokens_unreported": stats["tokens_unreported"],
+            "cache_pct": stats["cache_pct"],
             "seats": {r["seat"]: {"n": r["children"], "cache_pct": r["cache_pct"],
                                   "cost_usd": round(r["cost_usd"], 3), "wall_max_s": r["wall_max_s"]}
                       for r in stats["seats"]}}

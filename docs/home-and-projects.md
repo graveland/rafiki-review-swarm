@@ -89,18 +89,64 @@ This file names the seats for the PR pipeline. `gather`, `finder`, `panel` and
   Default `false`.
 - `verify_claims`: `true` sends "checked: nothing" answers to verifiers.
   Default `false`.
-- `lite`: the seats of the `lite` stage, `{"gather": ..., "panel": [...],
-  "consolidate": ...}`. Optional; only `lite` reads it, and a project without it
-  cannot run `lite`. The gather seat must be fundi (the panel forks its
-  conversation). A fundi panel seat gets one forked cell per focus; a claude-kind
-  seat gets one independent whole-change cell. The consolidator forks the
-  gatherer when it is fundi and the pack fits its window, and reads the change
-  itself otherwise. Kinds are read from the live presets at run time.
+- `lite`: the optional configuration for the single-stage `pr` and `design`
+  path. Set `gather` and `panel` (a nonempty list). The gather preset must be
+  fundi. A fundi panel seat forks once per focus; a claude-kind seat gets one
+  independent whole-change cell. Design and non-opted-in PRs require
+  `consolidate`, which forks the gatherer when it is fundi and the pack fits,
+  and reads independently otherwise. Opted-in lite PRs ignore `consolidate`.
 - `packet_exclude`: globs (`fnmatchcase`, so `*` crosses `/`) for changed files
   the packet leaves out whole, such as generated code. The change itself still
   reaches every seat through `packet/diff.patch`, and a range the gather seat
   asks for inside such a file is kept. Each drop is recorded as `packet-drop`
   friction. Default none.
+
+### PR verification policy
+
+For a `pr` or `delta` run, put `"verify": {}` in `pr.json` to opt in both
+tiers, or put the block inside `full` or `lite` to opt in just that tier.
+`full.verify` and `lite.verify` override top-level values key by key for their
+respective tiers. `delta` uses the full pipeline; `lite` supports `pr` and
+`design` only. An absent block leaves legacy verification in place. Design
+always uses legacy verification; whole-repository audit stages and their
+presets are separate.
+
+| Key | Meaning | Lite default | Full default |
+| --- | --- | --- | --- |
+| `per_claim` | Positive integer, baseline vote slots per canonical claim | `1` | `2` |
+| `escalate` | Distinct severities (`S1`, `S2`, `S3`) that add slots based on the first valid vote's verified severity | `["S1"]` | `[]` |
+| `escalate_to` | Positive integer, target slot count on escalation | `2` | `2` |
+| `compare_base` | Read the frozen base as well as the frozen head | `true` | `true` |
+| `cross_family` | Prefer family separation when selecting claim ballots | `true` | `true` |
+
+With `compare_base: true`, the run needs `tree/` and `base_tree/`. A positive
+verdict needs evidence from both: `introduced` requires that the base does not
+reach the same consequence, and `pre-existing` needs base lines that behave the
+same way. Head-only mode (`compare_base: false`) cannot return either positive
+verdict. It can still refute a claim on head evidence or leave it unproven.
+`verify_claims: true` also checks "checked: nothing" answers before merge so
+refutations are included as raw findings.
+
+Lite uses `review-merge:merge`, `review-lite:verify-claude` and
+`review-lite:verify-gpt` in fresh children. Use direct GPT (`gpt/`, `gptapi/`)
+and direct Claude (`anthropic/`) model routes. An active daemon quota parking
+label keeps a child in its slot; terminal provider unavailability can trigger a
+retry on another eligible seat. A weaker retry is marked as a family fallback.
+Same-family means actual source overlap, whether or not there was a retry.
+Required slots that cannot be filled may leave the claim `unproven`.
+Checks are instructed to read frozen evidence and not execute code. This is not
+a filesystem sandbox or a guarantee that the evidence cannot reveal its author.
+
+The report headline counts only `introduced` claims of verified S1 or S2.
+Raised severity is retained separately, and every raw occurrence (`R000001`,
+etc.) belongs to exactly one claim and appears in the appendix. Align using
+member evidence rather than location alone. In `grades.jsonl`, a claim's grade
+key is `verify/NN/C01` (attempt and claim ID), not the member row ID or the
+legacy file/bucket key. A reviewed alignment names the canonical gold slug in
+`bug`. Use the generated `verify/NN/gold/case/<case>` or, for caseless gold,
+`verify/NN/gold/bug/<slug>` record to mark `alignment_review: missing` after
+checking all claims. Leave it blank if unreviewed. `pr dispose` records triage
+against the claim key (or the legacy bucket key); it does not grade calibration.
 
 ### `projects/<name>/severity.md` and `evidence.md`
 

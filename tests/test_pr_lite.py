@@ -14,9 +14,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from review_swarm import pr_gather, pr_lite, pr_report, pr_runs, pr_state
+from review_swarm import analysis, pr_claims, pr_gather, pr_lite, pr_report, pr_runs, pr_state, pr_verify
 from review_swarm.common import Fail
 from tests.conftest import FakeRafiki
+from tests.test_claim_stage import group, read, vote
 from tests.test_pr_gather import (
     DAEMON,
     fake_gh,
@@ -391,3 +392,271 @@ def test_an_unreported_cost_is_counted_not_summed_as_zero(tmp_path):
     assert row["cost_usd"] == 0.5 and row["cost_unreported"] == 1 and stats["cost_unreported"] == 1
     assert row["cache_pct"] == 75
     assert "+1 unreported" in pr_lite.stats_table("01", stats)
+
+
+MERGER = pr_verify.MERGER
+CLAUDE, GPT = pr_verify.LITE_VERIFIERS
+
+
+@pytest.fixture
+def claim_lite(lite, monkeypatch):
+    project = {"lite": {"gather": LITE["gather"], "panel": LITE["panel"], "verify": {}},
+               "verify": {"escalate_to": 3}, "verify_claims": True}
+    path = lite.rdir / "project/pr.json"
+    path.write_text(json.dumps(project))
+    rk = lite.rk
+    del rk.presets[LITE["consolidate"]]
+    rk.presets.update({LITE["gather"]: {"model": "gptapi/gather"},
+                       LITE["panel"][1]: {"model": "gptapi/panel", "context_window": 200_000},
+                       MERGER: {"model": "gptapi/merge", "context_window": 10_000},
+                       CLAUDE: {"model": "anthropic/claude-check"}, GPT: {"model": "gptapi/check"}})
+
+    def info(cid):
+        meta = LiteFake.child_info(rk, cid)
+        spawn = next(s for s in rk.seat_spawns + rk.fork_spawns if s["child_id"] == cid)
+        preset = spawn["preset"]
+        spec = rk.presets[preset]
+        return dict(meta, model=spec["model"], kind=spec.get("kind", "fundi"),
+                    labels={**meta["labels"], "rafiki/preset": preset})
+
+    monkeypatch.setattr(rk, "child_info", info)
+    return lite, path, project
+
+
+def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite, monkeypatch):
+    lite, path, project = claim_lite
+    rk, rdir = lite.rk, lite.rdir
+    # The old key is ignored even if invalid and no matching preset exists.
+    project["lite"].update(consolidate=42, verify={"escalate_to": 2})
+    path.write_text(json.dumps(project))
+    nothing = {"checklist": [{"lens": "always-lens", "answer": "checked: nothing", "reason": "b is fine"}]}
+    checklist = {"holds": False, "reasoning": "The flow does not read a.", "finding": {
+        "file": "src/a.py", "line": 1, "title": "Checklist finding", "severity": "S2",
+        "claim": "The flow misses a", "evidence": "a = 1"}}
+    independent = json.loads(CELL_OTHER.split("```json\n")[1].split("\n```")[0])
+    independent.update(nothing)
+    independent["findings"].append(dict(independent["findings"][0], title="Distinct issue", line=2))
+    rk.answers[lite.prefix + "panel-1--whole"] = "```json\n" + json.dumps(independent) + "\n```"
+    cfg_reads = []
+    real_get = rk.get_preset
+    monkeypatch.setattr(rk, "get_preset", lambda name: (cfg_reads.append(name), real_get(name))[1])
+    real_info = rk.child_info
+
+    def info(cid):
+        meta = real_info(cid)
+        if meta["labels"].get("review/job") == "vote-c03-slot-01-try-01":
+            return dict(meta, status="exited", error="provider unavailable", cost_usd=0.07)
+        return meta
+
+    monkeypatch.setattr(rk, "child_info", info)
+    real_spawn = rk.spawn_seat
+    statuses, peaks = [], []
+    attempted_separate_verify = False
+    verification_cids = set()
+
+    def spawn(name, **kw):
+        nonlocal attempted_separate_verify
+        if not (key := kw["labels"].get("review/job")):
+            return real_spawn(name, **kw)
+        assert rdir / "tree" != kw["cwd"] and kw["cwd"] == rdir
+        assert "files.txt" not in str(kw["packet_files"])
+        assert "DELIVERY: SHARED PACK" not in kw["instruction"]
+        assert (rdir / pr_lite.CLAIM).is_file() and not (rdir / pr_verify.CLAIM).exists()
+        assert pr_state.load_state(rdir)["status"] == "lite-running"
+        if not attempted_separate_verify:
+            assert set(rk._children) <= set(rk.stops)
+            with pytest.raises(Fail, match="lite-running"):
+                pr_verify.stage_verify_pr(rk, lite.home, SimpleNamespace(run=lite.run["run_id"]))
+            attempted_separate_verify = True
+        if key == "merge":
+            assert "Checklist finding" in kw["instruction"]
+            answer = {"claims": [dict(group(1, "R000001", "R000003", "R000004"), file="src/a.py", line=1),
+                                 dict(group(2, "R000002"), file="src/b.py", line=2),
+                                 dict(group(3, "R000005"), file="src/a.py", line=1)]}
+        elif key.startswith("checklist-"):
+            assert kw["preset"] == GPT
+            answer = checklist
+        else:
+            assert not kw["packet_files"]
+            cid = key.split("-")[1].upper()
+            answer = (vote(cid, severity="S1" if cid == "C01" else "S2")
+                      if key != "vote-c03-slot-01-try-01" else None)
+            if cid == "C02":
+                answer = vote(cid, verdict="not-real", severity="none")
+        created = real_spawn(name, **kw)
+        verification_cids.add(created[0])
+        peaks.append(len(verification_cids - set(rk.stops)))
+        if answer is not None:
+            rk.answers[name] = "```json\n" + json.dumps(answer) + "\n```"
+        return created
+
+    monkeypatch.setattr(rk, "spawn_seat", spawn)
+    real_save = pr_state.save_state
+
+    def save(directory, state):
+        if directory == rdir:
+            statuses.append(state["status"])
+            if state["status"] == "done":
+                assert (rdir / pr_lite.CLAIM).exists()
+                assert (rdir / "review/01/stats.json").exists()
+        real_save(directory, state)
+
+    monkeypatch.setattr(pr_state, "save_state", save)
+    # Two fork cells and one independent cell raise findings; the two fork cells are one source.
+    out = run_stage(lite, focus=["general", "always-lens"], parallel=2)
+    assert statuses == ["lite-running", "done"] and max(peaks) == 2
+    assert set(rk._children) == set(rk.stops) and not (rdir / pr_lite.CLAIM).exists()
+    assert [p.name for p in (rdir / "verify").iterdir()] == ["01"]
+    assert out["candidates"] == 4 and out["introduced"] == 2 and out["claim_findings"] == 1, (
+        (rdir / "verify/01/verdicts.jsonl").read_text())
+    assert len(cfg_reads) == len(set(cfg_reads)) == 6 and LITE["consolidate"] not in cfg_reads
+    manifest = read(rdir / "packet/manifest.json")
+    assert manifest["pack_budget_tokens"] == int(200_000 * pr_lite.PACK_FRACTION)
+    assert manifest["verify"]["escalate_to"] == 2
+    assert {cell["delivery"] for cell in manifest["cells"].values()} == {"fork", "independent"}
+    assert manifest["seats"][MERGER] == {"kind": "fundi", "model": "gptapi/merge", "version": 1,
+                                         "context_window": 10_000}
+    assert not friction_of(rdir, "context-window")
+    vdir = rdir / "verify/01"
+    assert not (vdir / "consolidate").exists() and not (rdir / "packet/files.txt").exists()
+    vst, state = read(vdir / "state.json"), pr_state.load_state(rdir)
+    assert state["verify"] == vst["summary"] and state["lite"]["verify"] == state["lite"]["review"] == "01"
+    rows, raw = pr_claims.load_claim_rows(vdir)
+    assert len(raw) == 5 and rows[0]["sources"] == ["lite-fork", LITE["panel"][0]]
+    assert vst["ballots"]["C01"]["sources"] == {LITE["panel"][0]: ["anthropic"], LITE["panel"][1]: ["openai"]}
+    assert rows[0]["severity"] == "S1" and rows[0]["raised_severity"] == "S2"
+    assert rows[2]["family_fallback"]
+    assert vst["jobs"]["vote-c03-slot-01-try-01"]["status"] == "unavailable"
+    stats = read(rdir / "review/01/stats.json")
+    assert stats["phases_s"].keys() == {"gather", "cells", "merge_verify"}
+    seats = {r["seat"]: r for r in stats["seats"]}
+    assert seats[MERGER]["roles"] == {"merge": 1}
+    assert seats[GPT]["roles"] == {"checklist": 1, "vote": 2}
+    assert seats[CLAUDE]["roles"] == {"vote": 3}
+    assert seats[LITE["panel"][1]]["roles"] == {"cell": 2, "warm": 1}
+    assert seats[LITE["panel"][0]]["delivery"] == "independent"
+    assert sum(r["children"] for r in stats["seats"]) == len(rk._children)
+    assert stats["cost_usd"] == pytest.approx(0.18)
+    report = pr_report.write_report(rdir, rdir.parent / "claim-report.md").read_text()
+    assert "2 introduced S1+S2 claims" in report and "Checklist finding" in report and "R000005" in report
+    gold = lite.home.projects / "demo/gold/bugs.jsonl"
+    gold.write_text(json.dumps({"bug": "stale", "case": "stale-after-change", "commit": lite.run["head"],
+                                "grade": "real", "titles": ["Stale a"], "locations": ["src/a.py:1"],
+                                "expected_verdict": "introduced"}) + "\n")
+    (comparison,) = analysis.compare_pr(lite.home, [lite.run["run_id"]])
+    assert comparison["format"] == "claim-v1" and comparison["raw_rows"] == 5
+    assert comparison["classification_accuracy"] == 1.0 and comparison["recall"] == 1.0
+    assert comparison["precision"] == 0.5 and comparison["all_child_dollars"] == pytest.approx(stats["cost_usd"])
+    assert comparison["all_child_count"] == len(rk._children) and not comparison["children_unknown_kind"]
+
+
+@pytest.mark.parametrize("failure", ["stop requested", "worker read failed"])
+def test_claim_lite_verify_unwind_cleans_children_without_done(claim_lite, monkeypatch, failure):
+    lite, _, _ = claim_lite
+    rk, rdir = lite.rk, lite.rdir
+    stop = pr_lite.StopWatch(rk)
+    monkeypatch.setattr(pr_lite, "StopWatch", lambda _: stop)
+    original = rk.spawn_seat
+
+    def spawn(name, **kw):
+        result = original(name, **kw)
+        if kw["preset"] == MERGER:
+            if failure == "stop requested":
+                stop.stopped.set()
+            else:
+                info = rk.child_info
+
+                def fail_info(cid):
+                    if cid == result[0]:
+                        raise RuntimeError(failure)
+                    return info(cid)
+
+                monkeypatch.setattr(rk, "child_info", fail_info)
+        return result
+
+    statuses = []
+    real_save = pr_state.save_state
+
+    def save(directory, state):
+        if directory == rdir:
+            statuses.append(state["status"])
+        real_save(directory, state)
+
+    monkeypatch.setattr(pr_state, "save_state", save)
+    monkeypatch.setattr(rk, "spawn_seat", spawn)
+    with pytest.raises((Fail, RuntimeError), match=failure):
+        run_stage(lite, focus=["general"])
+    assert statuses == ["lite-running", "lite-failed"]
+    assert not (rdir / pr_lite.CLAIM).exists() and not (rdir / pr_verify.CLAIM).exists()
+    assert set(rk._children) == set(rk.stops)
+    assert read(rdir / "verify/01/state.json")["status"] == "failed"
+    assert not (rdir / "verify/01/verdicts.jsonl").exists()
+
+
+@pytest.mark.parametrize("error", ["policy", "base", "preset", "route"])
+def test_claim_lite_validates_before_gather(claim_lite, error):
+    from shutil import rmtree
+
+    lite, path, project = claim_lite
+    if error == "policy":
+        project["lite"]["verify"] = {"compare_base": "yes"}
+        path.write_text(json.dumps(project))
+        match = r"lite\.verify\.compare_base"
+    elif error == "base":
+        rmtree(lite.rdir / "base_tree")
+        match = "frozen base_tree"
+    elif error == "preset":
+        del lite.rk.presets[GPT]
+        match = GPT
+    else:
+        lite.rk.presets[GPT]["model"] = "vendor/routed-model"
+        match = "expected a direct"
+    with pytest.raises(Fail, match=match):
+        run_stage(lite)
+    assert not lite.rk.events
+
+
+def test_design_keeps_legacy_consolidation_even_with_verify_blocks(lite, tmp_path):
+    doc = tmp_path / "design.md"
+    doc.write_text("# Design\nKeep a and b consistent.\n")
+    project = {"lite": {**LITE, "verify": False}, "verify": False}
+    (lite.home.projects / "demo/pr.json").write_text(json.dumps(project))
+    # Isolate the two runs even if both IDs would otherwise use the same second.
+    lite.rdir.rename(lite.rdir.with_name("prior-pr"))
+    lite.rdir, lite.run = pr_runs.pr_run_new(lite.home, "demo", "design", doc=str(doc), daemon=DAEMON)
+    prefix = f"lite-{lite.run['run_id']}-"
+    lite.rk.answers.update({prefix + k.removeprefix(lite.prefix): answer for k, answer in lite.rk.answers.copy().items()})
+    out = run_stage(lite)
+    manifest = read(lite.rdir / "packet/manifest.json")
+    assert "verify" not in manifest and LITE["consolidate"] in manifest["seats"]
+    assert "confirmed" in out and "introduced" not in out
+    assert any(s["preset"] == LITE["consolidate"] for s in lite.rk.fork_spawns)
+    assert all(s["packet_files"] == ["packet/intent.md"] for s in lite.rk.seat_spawns)
+
+
+def test_head_only_claim_lite_without_consolidator_or_base(claim_lite, monkeypatch):
+    from shutil import rmtree
+
+    lite, path, project = claim_lite
+    project["lite"]["verify"] = {"compare_base": False}
+    path.write_text(json.dumps(project))
+    rmtree(lite.rdir / "base_tree")
+    del lite.rk.presets[LITE["panel"][1]]["context_window"]
+    original = lite.rk.spawn_seat
+
+    def spawn(name, **kw):
+        key = kw["labels"].get("review/job")
+        if key == "merge":
+            answer = {"claims": [group(1, "R000001", "R000002")]}
+        elif key and key.startswith("vote-"):
+            assert "Base comparison disabled" in kw["instruction"]
+            answer = vote(verdict="not-real", severity="none", base="")
+        else:
+            return original(name, **kw)
+        lite.rk.answers[name] = "```json\n" + json.dumps(answer) + "\n```"
+        return original(name, **kw)
+
+    monkeypatch.setattr(lite.rk, "spawn_seat", spawn)
+    assert run_stage(lite, focus=["general"])["not-real"] == 1
+    [note] = friction_of(lite.rdir, "context-window")
+    assert (note["stage"], note["attempt"], note["seat"]) == ("lite", "01", LITE["panel"][1])

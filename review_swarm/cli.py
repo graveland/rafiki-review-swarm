@@ -67,21 +67,25 @@ def add_stage_parsers(sub):
     # the operator may vary.
     for name, help_ in (("gather", "stage: build the review packet, price it, stop at awaiting-confirm"),
                         ("review", "stage: the finder cells and the always-on lens panel"),
-                        ("verify-pr", "stage: verify each cluster with fresh panel children")):
-        sp = sub.add_parser(name, help=help_)
+                        ("verify-pr", "stage: full-tier claim verification (opt-in) or legacy cluster verification")):
+        sp = sub.add_parser(name, help=help_, description=help_)
         sp.add_argument("run")
-        sp.add_argument("--model", help="override the seat's model (the preset still fixes prompt, tools, budget); recorded on the attempt")
+        model_help = "override the seat's model (the preset still fixes prompt, tools, budget); recorded on the attempt"
+        if name == "verify-pr":
+            model_help += "; legacy verification only"
+        sp.add_argument("--model", help=model_help)
         sp.add_argument("--timeout", type=int, default=1800, help="per-child seconds")
         sp.add_argument("--parallel", type=int, default=stages.FIND_CAP, help="workers in flight at once")
 
-    lt = sub.add_parser("lite", help="stage: one gatherer, a panel forked from its transcript, one consolidator")
+    lite_help = "stage: shared gather, forked panel with independent control, then opt-in claims or legacy consolidation"
+    lt = sub.add_parser("lite", help=lite_help, description=lite_help)
     lt.add_argument("run")
     lt.add_argument("--focus", type=lambda v: [x.strip() for x in v.split(",") if x.strip()],
                     help="comma-separated focuses to run instead of all (`general` plus every resolved lens); "
                          "for experiments")
     lt.add_argument("--timeout", type=int, default=pr_lite.DEFAULT_TIMEOUT, help="per-child seconds")
     lt.add_argument("--parallel", type=int, default=pr_lite.DEFAULT_PARALLEL,
-                    help="fork cells in flight at once (kept low: cells of one seat share a provider cache "
+                    help="fork cells or fresh claim workers in flight at once (kept low: fork cells share a provider cache "
                          "bucket, which overflows to cold machines under a high request rate)")
 
     # Not a stage: a read of finished runs, so no seat and no daemon. It is defined
@@ -204,8 +208,8 @@ def swarm_main(argv=None):
     pd = prsub.add_parser("dispose", help="record a human disposition for one issue in a run's grading sheet")
     pd.add_argument("run")
     pd.add_argument("issue_id", metavar="ISSUE",
-                    help="the sheet's issue key: file plus a 30-line bucket, the same key prior.json uses "
-                         "(e.g. src/a.py:0)")
+                    help="triage key: verify/NN/C01 for a claim, or legacy file:30-line-bucket (e.g. src/a.py:0); "
+                         "a disposition is not a calibration grade")
     pd.add_argument("disposition", choices=list(analysis.DISPOSITIONS))
     pd.add_argument("--note", help="why: the deciding lines")
 
@@ -432,10 +436,8 @@ def pr_dispose(home, args):
 
     The sheet is the one sanctioned edit to a finished run (the model grades stay
     marked until a human confirms them), so this writes it and nothing else: the
-    run's packet, verdicts and state are never touched. The issue key is the
-    sheet's own, `analysis.issue_key` (file plus a 30-line bucket), the same key
-    the run report and prior.json use, so a delta built from this run carries the
-    disposition forward.
+    run's packet, verdicts and state are never touched. Use the report's
+    attempt-scoped claim key or legacy file and bucket key for delta triage.
     """
     rdir, run = home.load_run(args.run)
     rec = analysis.set_disposition(rdir, args.issue_id, args.disposition, args.note)
@@ -592,7 +594,7 @@ def launch(target, home, args):
     parsed = stage_parser("launch").parse_args(["--home", str(home.path), "--data", str(home.data)] + rest)
     if parsed.stage == "compare-pr":
         raise Fail("launch runs one stage; compare-pr is not a stage: run it directly")
-    home.load_run(parsed.run)
+    rdir, run = home.load_run(parsed.run)
     # The stage keeps --parallel workers in flight; without a grant the daemon's
     # default live-children cap would refuse the rest of every batch.
     max_children = args.max_children or max(getattr(parsed, "parallel", stages.FIND_CAP), getattr(parsed, "mappers", 0))
@@ -601,8 +603,7 @@ def launch(target, home, args):
         # --parallel fork cells. Kinds are only known to the daemon, so every
         # panel seat is counted as independent: a grant too large is harmless, one
         # too small refuses a spawn mid-run.
-        rdir, _ = home.load_run(parsed.run)
-        max_children = parsed.parallel + len(pr_lite.lite_config(rdir)["panel"]) + 1
+        max_children = parsed.parallel + len(pr_lite.lite_config(rdir, run.get("mode"))["panel"]) + 1
     rk = target.client()
     cid = rk.spawn_script(f"review-{parsed.stage}-{parsed.run}", cwd=home.data, repo=args.repo, script="review",
                           args=["--data", str(home.data)] + rest, max_cost=args.max_cost, max_children=max_children,

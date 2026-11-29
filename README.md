@@ -52,10 +52,11 @@ pymodule_start                                                 in <home>/.venv (
   credentials in its own environment. It must be able to read your target
   checkouts and write your data dir; its `--root` is a working directory, not a
   sandbox.
-- **Models for the seats you use.** fundi seats (the `review-pr:` and `review:`
-  groups) name OpenRouter models, so the daemon needs an OpenRouter key. claude
-  seats (the `*-claude:` groups) run Claude Code under the executor's Claude
-  login (`CLAUDE_CONFIG_DIR` in the executor's environment).
+- **Models for the seats you use.** Opted-in PR reviews use direct GPT
+  (`gpt/` or `gptapi/`) and direct Claude (`anthropic/`) models. A claude-kind
+  seat runs Claude Code under the executor's Claude login (`CLAUDE_CONFIG_DIR`
+  in the executor's environment). Legacy and audit seats retain their own preset
+  requirements.
 - **`gh`**, authenticated, for PR, design and delta reviews (they read PR
   metadata).
 
@@ -202,7 +203,7 @@ uv run review-swarm report <run-id> --out review.md
 `--mode delta --pr <number> --since <run-id>` re-judges an earlier review's
 findings against the fixes.
 
-### The lite tier: one gather, a forked panel, one consolidator
+### The lite tier: shared gathering, independent control, and verification
 
 ```
 uv run review-swarm pr new <project> --mode pr --pr <number>
@@ -216,19 +217,28 @@ conversation; every fundi panel seat then forks that conversation once per focus
 (`general` plus every lens the run resolves), so the exploration is paid once and
 each extra lens costs roughly its own answer turns. A claude-kind panel seat cannot
 be forked to: it reviews the whole change independently, every lens on its
-checklist, and is the control against what the gatherer never read. One
-consolidator then marks every finding confirmed, refuted or uncertain; nothing is
-dropped, and the report shows refuted findings beside their refutation. Seats come
-from the `lite` section of the project's `pr.json`. `launch` grants
-`--max-children` of `--parallel` plus the panel size plus one unless you pass it.
+checklist, and is the control against what the gatherer never read. Forked
+cells count as one evidence source, not independent corroboration.
+
+For PRs with `"verify": {}` at the top level or inside `lite` in `pr.json`,
+`lite` merges the pooled rows into canonical claims and dispatches fresh checks
+without forking the gatherer. No separate `verify-pr` step is needed. The report
+leads with verified **introduced S1+S2 claims**, not the severity raised by the
+panel, and preserves the original member rows and verdict evidence. `unproven`
+means there is not enough verified evidence, not that the claim is false.
+Design and PRs without the opt-in still use `lite.consolidate`. Seats come from
+`lite` in `pr.json`; `launch` grants `--max-children` of `--parallel` plus the
+panel size plus one unless you pass it. See [PR verification policy](docs/home-and-projects.md#pr-verification-policy)
+for options, defaults, triage and grading keys.
 
 Every stage's per-child `--timeout` counts from the later of the child's spawn and
 the last moment it was parked on a rate limit. A claude seat whose turn dies of an
 Anthropic 429 is resumed by the daemon when the window resets (the child row
 carries `rafiki/rate-limit-resume-at` until then), so the stage waits for it,
 keeps its `--parallel` slot, and never stops it: stopping it would cancel the
-resume and record an empty answer. A seat the daemon gives up on (three resumes
-in a row with no success) loses the label and times out normally.
+resume and record an empty answer. A terminal availability failure is different from parking: the claim checker can
+try an eligible unused seat and records fallback and any loss of family
+separation. A small pool can leave required slots unanswered.
 
 ### A whole repository
 

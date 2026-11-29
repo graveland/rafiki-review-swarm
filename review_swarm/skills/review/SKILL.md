@@ -1,6 +1,6 @@
 ---
 name: review
-description: Run a review-swarm review of a design doc, a squashed PR, the fixes pushed after a review, or a whole-repo audit of a project's checkout. Use when asked to audit or sweep a repository rather than one change, when a design doc has landed or before implementing a destructive or safety-bypassing path, when a PR is squashed and about to be marked ready or handed to a human reviewer, or when fixes have been pushed after a review and need re-judging. For a single PR, the lighter `lite` stage (one gatherer, a panel forked from its reading, one consolidator) is the default; the full gather/review/verify-pr pipeline is for when a PR earns it.
+description: Run a review-swarm review of a design doc, a squashed PR, the fixes pushed after a review, or a whole-repo audit of a project's checkout. Use when asked to audit or sweep a repository rather than one change, when a design doc has landed or before implementing a destructive or safety-bypassing path, when a PR is squashed and about to be marked ready or handed to a human reviewer, or when fixes have been pushed after a review and need re-judging. For a single PR, the lighter `lite` stage (shared gather, forked panel with independent control, then verification) is the default; the full gather/review/verify-pr pipeline is for when a PR earns it.
 ---
 
 # review
@@ -56,10 +56,15 @@ For a change run, `<stage>` is `gather`, `review` or `verify-pr`, run in that
 order, or the single `lite` stage for a `pr` or `design` run whose project's
 `pr.json` has a `lite` section. Prefer `lite` for one PR: one gatherer reads the
 change, the fundi panel seats fork its conversation per lens, a claude-kind seat
-reviews independently, and one consolidator annotates every finding. Its child
-grant is `--parallel` (default 6) plus the panel size plus one. Read its report's
+reviews independently. With `verify` or `lite.verify` present in `pr.json` (an
+empty object opts in), lite merges the pooled findings and uses fresh claim
+checks, without a second stage or any gather fork for verification. Design and
+non-opted-in PRs use the legacy consolidator. Its child grant is `--parallel` (default 6) plus the panel size plus one. Read its report's
 "Raised by" line before leaning on agreement: forked seats share one gatherer's
-reading, so their agreement is not independent corroboration.
+reading, so their agreement is not independent corroboration. For claim mode,
+lead with verified introduced S1+S2, not raised severity; `unproven` is not a
+refutation. Use `verify/NN/C01` for claim triage with `pr dispose`; it records no
+calibration grade. See the project's PR verification policy for grade keys.
 
 For an audit run `<stage>` is `map`, then `find`, then `verify`, with the operator
 between `map` and `find` (see "Running an audit" below).
@@ -92,7 +97,9 @@ silent run-time failure, as a fit claim. `pr status <run>` prints the same lines
 
 The same shape with `pr abort <run>` abandons the run instead, and with `pr status
 <run>` reads one without touching it. After the confirm, start `review`; `verify-pr`
-follows a finished review.
+follows a finished full-tier review. Top-level `verify` or `full.verify` opts
+PR/delta into fresh claim checks. Use direct GPT and direct Claude routes for
+this path. Do not run `verify-pr` after `lite`.
 
 gather lands at `confirmed` directly when the packet is under the threshold and no
 seat with a reported context window is over it, the ordinary path while no window
