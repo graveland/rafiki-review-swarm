@@ -1152,3 +1152,141 @@ def test_the_gather_seat_is_told_the_project_s_tools(run_dir):
     build(run_dir)
     gathers = [s["instruction"] for s in run_dir.rk.seat_spawns if s["preset"] == "review-pr:gather"]
     assert gathers and all("Use mcp__codescan__code_search on tree code.demo." in t for t in gathers)
+
+
+def opt_in_full(run_dir, *, verify=None, full=None):
+    config = run_dir.rdir / "project" / "pr.json"
+    doc = json.loads(config.read_text())
+    doc["verify"] = {} if verify is None else verify
+    if full is not None:
+        doc["full"] = {"verify": full}
+    config.write_text(json.dumps(doc))
+    for seat, spec in SEATS.items():
+        model = "anthropic/claude-opus-5-5" if spec["kind"] == "claude" else "gptapi/gpt-sol-latest"
+        run_dir.rk.presets[seat] = {**spec, "model": model}
+    run_dir.rk.presets[pr_gather.MERGE_SEAT] = {
+        "kind": "fundi", "model": "gptapi/gpt-terra-latest", "max_cost": 5, "context_window": 128000,
+    }
+
+
+def test_full_manifest_and_policy_aware_estimate(run_dir):
+    opt_in_full(run_dir, verify={"per_claim": 1}, full={"escalate": ["S1"], "escalate_to": 3})
+    manifest = build(run_dir)
+    assert manifest["verify"] == {"per_claim": 1, "escalate": ["S1"], "escalate_to": 3,
+                                  "compare_base": True, "cross_family": True}
+    assert manifest["seats"][pr_gather.MERGE_SEAT] == {
+        **run_dir.rk.presets[pr_gather.MERGE_SEAT], "version": 1,
+    }
+    assert json.loads((run_dir.rdir / "packet" / "manifest.json").read_text()) == manifest
+    est = pr_gather.estimate(run_dir.rk, run_dir.rdir, manifest)
+    ver = est["verify"]
+    assert ver["base_check"] == "enabled"
+    assert ver["merge_spawns"] == 1
+    assert ver["assumed_claims"] == ver["baseline_vote_target"] == 5
+    assert ver["additional_votes_if_all_qualify"] == 10
+    assert pr_gather.MERGE_SEAT not in ver["baseline_votes_by_seat"]
+    assert pr_gather.MERGE_SEAT not in ver["additional_votes_by_seat"]
+    assert ver["checklist_spawns_by_seat"] == {f"review-pr:verify-{n}": 2 for n in (1, 2, 3)}
+    assert est["fundi"]["usd_upper_bound"] is None
+    assert est["fundi"]["by_seat"][pr_gather.MERGE_SEAT] == 5
+    assert est["claude"]["input_tokens"] == 5 * manifest["total_tokens"]
+    assert ver["additional_claude_input_tokens"] == 3 * manifest["total_tokens"]
+    changed = {**manifest, "verify": {**manifest["verify"], "per_claim": 2, "escalate": []}}
+    est2 = pr_gather.estimate(run_dir.rk, run_dir.rdir, changed)
+    assert est2["verify"]["baseline_vote_target"] == 10
+    assert est2["verify"]["additional_votes_if_all_qualify"] == 0
+    assert est2["fundi"]["by_seat"][pr_gather.MERGE_SEAT] == 5
+    assert est2["fundi"]["usd_baseline_estimate"] > est["fundi"]["usd_baseline_estimate"]
+
+
+def test_full_estimate_distinguishes_disabled_and_missing_base(run_dir):
+    legacy = build(run_dir)
+
+    def estimate(manifest):
+        return pr_gather.estimate(run_dir.rk, run_dir.rdir, manifest)
+
+    assert "verify" not in legacy and pr_gather.MERGE_SEAT not in legacy["seats"]
+    assert estimate(legacy) == estimate({**legacy, "base": None})
+    opt_in_full(run_dir, verify={"per_claim": 1, "escalate": ["S1"], "escalate_to": 3})
+    full = build(run_dir)
+    disabled = {**full, "verify": {**full["verify"], "compare_base": False}}
+    (run_dir.rdir / "base_tree").rename(run_dir.rdir / "missing_frozen_base")
+    for manifest, mode in [(full, "missing-base"), (disabled, "disabled")]:
+        ver = estimate(manifest)["verify"]
+        assert ver["base_check"] == mode
+        assert ver["baseline_vote_target"] == 5
+        assert ver["additional_votes_if_all_qualify"] == 0
+
+
+@pytest.mark.parametrize("bad", ["policy", "preset", "override", "provider"])
+def test_full_gather_refuses_bad_policy_or_route_before_spending(run_dir, bad):
+    opt_in_full(run_dir, verify={"per_claim": 0} if bad == "policy" else {})
+    if bad == "preset":
+        run_dir.rk.presets["review-pr:verify-3"]["model"] = GPT
+    if bad == "provider":
+        run_dir.rk.presets[pr_gather.MERGE_SEAT]["provider"] = "openrouter"
+    with pytest.raises(Fail, match="per_claim|expected a direct|provider"):
+        pr_gather.build_packet(run_dir.rk, run_dir.home, run_dir.rdir, lens_generic=run_dir.lens_generic,
+                               model=GPT if bad == "override" else None)
+    assert run_dir.rk.seat_spawns == []
+
+
+def test_full_gather_validates_and_records_a_direct_override(run_dir):
+    opt_in_full(run_dir)
+    model = "gptapi/gpt-astra-latest"
+    manifest = pr_gather.build_packet(run_dir.rk, run_dir.home, run_dir.rdir,
+                                      lens_generic=run_dir.lens_generic, model=model)
+    assert run_dir.rk.seat_spawns[0]["model"] == manifest["gather_model_override"] == model
+    assert manifest["seats"]["review-pr:gather"]["model"] == "gptapi/gpt-sol-latest"
+
+
+def claim_attempt(run_dir):
+    sdir = run_dir.home.runs / "demo" / "20240101-000000"
+    attempt = sdir / "verify" / "02"
+    attempt.mkdir()
+    (attempt / "state.json").write_text(json.dumps({"format": "claim-v1"}))
+    claims, rows, verdicts = [], [], []
+    for i, verdict in enumerate(("introduced", "contested", "unproven", "pre-existing", "not-real"), 1):
+        row = {"row_id": f"R{i:06d}", "id": f"legacy{i}"}
+        rows.append(row)
+        claim = {"id": f"C{i:02d}", "title": f"Title {i}", "file": "src/a.py", "line": 2,
+                 "mechanism": f"mechanism {i}", "consequence": f"consequence {i}",
+                 "members": [row["row_id"]], "representative": row["row_id"]}
+        claims.append(dict(claim, fallback=i == 1))
+        verdicts.append(dict(claim, format="claim-v1", verdict=verdict, severity="S2" if i == 1 else "none",
+                             raised_severity="S2", votes=[], sources=[], raised_by=[], same_family=False,
+                             family_fallback=False))
+    (attempt / "merge.json").write_text(json.dumps({"format": "claim-v1", "claims": claims,
+                                                    "rows": rows, "notes": []}))
+    (attempt / "verdicts.jsonl").write_text("".join(json.dumps(v) + "\n" for v in verdicts))
+    return sdir, attempt
+
+
+def test_delta_inherits_canonical_claims_with_independent_dispositions(run_dir):
+    sdir, _ = claim_attempt(run_dir)
+    analysis.set_disposition(sdir, "verify/02/C01", "agree")
+    analysis.set_disposition(sdir, "verify/02/C02", "need-info")
+    opt_in_full(run_dir)
+    build(run_dir)
+    prior = json.loads((run_dir.rdir / "packet" / "prior.json").read_text())["verdicts"]
+    assert prior == [
+        {"id": f"verify/02/C{i:02d}", "title": f"Title {i}", "file": "src/a.py", "line": 2,
+         "claim": f"Mechanism: mechanism {i}\nConsequence: consequence {i}",
+         "verdict": verdict, "disposition": disposition}
+        for i, verdict, disposition in [(1, "introduced", "agree"), (2, "contested", "need-info")]
+    ]
+
+
+@pytest.mark.parametrize("bad", ["format", "membership"])
+def test_delta_rejects_unknown_or_corrupted_claim_attempt(run_dir, bad):
+    _, attempt = claim_attempt(run_dir)
+    if bad == "format":
+        (attempt / "state.json").write_text(json.dumps({"format": "claim-v2"}))
+        match = "unknown verify format"
+    else:
+        vfile = attempt / "verdicts.jsonl"
+        vfile.write_text(vfile.read_text().replace('"members": ["R000001"]', '"members": ["R999999"]'))
+        match = "members does not match merge.json"
+    with pytest.raises(Fail, match=match):
+        build(run_dir)
+    assert run_dir.rk.seat_spawns == []

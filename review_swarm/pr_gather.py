@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+import re
+from collections import Counter
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-from . import analysis, pr_state, presets
+from . import analysis, pr_claims, pr_state, presets
 from . import lenses as lenses_mod
 from .common import (
     LENSES,
@@ -26,6 +28,7 @@ from .stages import wait_settled
 GATHER_TIMEOUT = 1200       # one seat, one answer
 CONTEXT_BUDGET_TOKENS = 20_000   # what the gather seat may spend on context ranges
 CONTEXT_FRACTION = 0.6      # share of a seat's window the packet may take before it blocks
+MERGE_SEAT = "review-merge:merge"
 CLAIM = ".gather.lock"      # this stage's in-progress marker on disk
 
 # A path with any of these is a glob to the daemon's pre-fill reader, which runs
@@ -193,14 +196,35 @@ def release_gather(rdir, path):
         print(f"gather: could not clear the in-progress marker ({e})")
 
 
-def seat_presets(rk, pjson):
+def full_verify_config(pjson, mode):
+    try:
+        return pr_claims.verify_config(pjson, "full", mode)
+    except ValueError as e:
+        raise Fail(f"pr.json: {e}") from e
+
+
+def require_direct_model(model, what, *, kind=None):
+    """Require an explicit first-party route, not a provider alias or routing policy."""
+    if (not isinstance(model, str)
+            or re.fullmatch(r"(?:gpt|gptapi|anthropic)/[a-zA-Z0-9][a-zA-Z0-9._-]*", model) is None):
+        raise Fail(f"{what}: expected a direct gpt/, gptapi/, or anthropic/ model, got {model!r}")
+    if kind == "claude" and not model.startswith("anthropic/"):
+        raise Fail(f"{what}: a claude-kind seat requires a direct anthropic/ model, got {model!r}")
+
+
+def seat_presets(rk, pjson, *, claim_verify=False, selected=None):
     """{name: {version, kind, model, max_cost, context_window}} from the daemon,
     so the packet records the seat policy it was built against. The kind rule is
     seat_kind's: an absent kind is a fundi seat. A preset with no max_cost stays
     null: the seat has no cap, which is not the same as a cap of zero, and a
     preset that carries no window stays null for the same reason."""
     out = {}
-    for name in run_seats(pjson):
+    names = run_seats(pjson) if selected is None else list(dict.fromkeys(selected))
+    if claim_verify and selected is None:
+        if MERGE_SEAT in names:
+            raise Fail(f"pr.json: {MERGE_SEAT} is reserved for the claim merge")
+        names.append(MERGE_SEAT)
+    for name in names:
         live = presets.live_seat(rk, name)
         if live is None:
             raise Fail(f"preset {name} not found")
@@ -215,6 +239,13 @@ def seat_presets(rk, pjson):
             "max_cost": get("max_cost"),
             "context_window": _field(spec, _WINDOW_KEYS),
         }
+        if claim_verify:
+            kind, model = out[name]["kind"], out[name]["model"]
+            if kind not in ("claude", "fundi"):
+                raise Fail(f"preset {name}: kind {kind!r} is not a review seat kind")
+            require_direct_model(model, f"preset {name}", kind=kind)
+            if get("provider") not in (None, "", model.split("/", 1)[0]):
+                raise Fail(f"preset {name}: provider {get('provider')!r} does not match direct model {model!r}")
     return out
 
 
@@ -384,20 +415,43 @@ def prior_rows(home, run):
     confirmed or contested, so this review does not re-litigate the settled
     parts.
 
-    An issue is selected by its OWN verdict, never its bucket's: a bucket is one
-    row but holds several distinct issues, so a confirmed issue sharing a bucket
-    with a refuted sibling is still prior and the refuted one is not. Each row
-    also carries the issue's disposition: the triage outcome a human recorded in
-    the since run's grading sheet (agree / disagree / need-info; see
-    `analysis.set_disposition`), keyed the way the run report and compare key a
-    verdict (`analysis.issue_key`), and null while none is recorded. A calibration
-    grade is not a disposition: a grade says whether the bot was right, which is a
-    different question from what was decided about the finding. A since run that is
-    missing, is not done, or belongs to another project is a Fail naming which (see
-    `since_run_dir`)."""
+    Claims carry their attempt-qualified identity. Legacy buckets still select
+    members by their own verdict and use the bucket key for dispositions.
+    """
     sdir = since_run_dir(home, run)
     vfile = latest_verdicts_file(sdir)
     dispositions = analysis.dispositions_by_issue(sdir)
+    state_path = vfile.parent / "state.json"
+    try:
+        state = json.loads(state_path.read_text())
+    except FileNotFoundError:
+        state = {}
+    except (OSError, UnicodeError, ValueError) as e:
+        raise Fail(f"{state_path}: {e}") from e
+    if not isinstance(state, dict):
+        raise Fail(f"{state_path}: expected an object")
+    if "format" in state:
+        if state["format"] != pr_claims.FORMAT:
+            raise Fail(f"{state_path}: unknown verify format {state['format']!r}")
+        try:
+            claims, _ = pr_claims.load_claim_rows(vfile.parent)
+        except ValueError as e:
+            raise Fail(str(e)) from e
+        attempt = vfile.parent.relative_to(sdir).as_posix()
+        rows = []
+        for row in claims:
+            if row["verdict"] in ("introduced", "contested"):
+                issue = f"{attempt}/{row['id']}"
+                rows.append({"id": issue, **{k: row[k] for k in ("title", "file", "line", "verdict")},
+                             "claim": f"Mechanism: {row['mechanism']}\nConsequence: {row['consequence']}",
+                             "disposition": dispositions.get(issue) or None})
+    else:
+        rows = legacy_prior_rows(vfile, dispositions)
+    # A row with no line sorts first rather than being pinned to line 0.
+    return sorted(rows, key=lambda r: (str(r.get("file")), as_int(r.get("line")) or -1, str(r.get("id"))))
+
+
+def legacy_prior_rows(vfile, dispositions):
     rows = []
     for n, line in enumerate(vfile.open(), 1):
         if not line.strip():
@@ -408,6 +462,8 @@ def prior_rows(home, run):
             raise Fail(f"{vfile}:{n}: {e}") from e
         if not isinstance(row, dict):
             raise Fail(f"{vfile}:{n}: a verdict row must be an object, got {type(row).__name__}")
+        if "format" in row:
+            raise Fail(f"{vfile}:{n}: versioned verdict requires a matching verify state format")
         for m in prior_members(row):
             verdict = str(m.get("verdict") or "")
             if verdict not in ("confirmed", "contested"):
@@ -417,9 +473,6 @@ def prior_rows(home, run):
                      "verdict": verdict}
             issue["disposition"] = dispositions.get(analysis.issue_key(issue), "") or None
             rows.append(issue)
-    # Sorted for byte-stability. The line here is an ordering key only: a row
-    # with no line sorts first rather than being pinned to line 0.
-    rows.sort(key=lambda r: (str(r.get("file")), as_int(r.get("line")) or -1, str(r.get("id"))))
     return rows
 
 
@@ -467,7 +520,7 @@ def list_field(rdir, seat, doc, key):
     return []
 
 
-def gather_context(rk, rdir, run, packet_files, instruction, seat):
+def gather_context(rk, rdir, run, packet_files, instruction, seat, *, model=None):
     """One gather seat, one answer. A seat that never spawns, never answers, or
     answers without a JSON block leaves an empty context and a friction entry:
     the run continues with a smaller packet rather than dying here. Every row
@@ -477,7 +530,7 @@ def gather_context(rk, rdir, run, packet_files, instruction, seat):
     try:
         cid, _, delivery = rk.spawn_seat(f"gather-{run['run_id']}", preset=seat, cwd=rdir,
                                          packet_files=packet_files, instruction=instruction,
-                                         labels=labels)
+                                         labels=labels, model=model)
     except Fail as e:
         pr_state.append_friction(rdir, {"seat": seat, "kind": "spawn-error", "note": str(e)})
         print(f"gather: SPAWN FAILED {e}")
@@ -567,7 +620,7 @@ def packet_basics(home, rdir, run, lens_dir, *, lens_generic):
     return intent, diff, selected
 
 
-def build_packet(rk, home, rdir, *, lens_generic):
+def build_packet(rk, home, rdir, *, lens_generic, model=None):
     """Write packet/ in the fixed order the seats depend on, and return the
     manifest. Byte-identical for identical inputs: nothing here reads a clock,
     a network answer that is not sorted, or an unordered mapping.
@@ -584,6 +637,15 @@ def build_packet(rk, home, rdir, *, lens_generic):
                    f"review and verify attempts were run against, so it is never rewritten")
     pjson = pr_json(rdir)
     mode = run["mode"]
+    cfg = full_verify_config(pjson, mode)
+    seats = None
+    if cfg is not None:
+        fanout(pjson, str(rdir / "project" / "pr.json"))
+        seats = seat_presets(rk, pjson, claim_verify=True)
+        if model is not None:
+            require_direct_model(model, "gather model override", kind=seats[pjson["gather"]]["kind"])
+    else:
+        model = None
     packet = rdir / "packet"
     intent, _diff, selected = packet_basics(home, rdir, run, pjson.get("lens_dir"), lens_generic=lens_generic)
 
@@ -628,7 +690,7 @@ def build_packet(rk, home, rdir, *, lens_generic):
         changed_files="\n".join(run["files_changed"]) or "(no changed files in this run)",
         budget_tokens=str(CONTEXT_BUDGET_TOKENS)))
     seat = pjson["gather"]
-    context, notes = gather_context(rk, rdir, run, gather_files, instruction, seat)
+    context, notes = gather_context(rk, rdir, run, gather_files, instruction, seat, model=model)
     # A group that is not {name, paths} would meet a downstream `g.get` and crash
     # review, so a malformed answer is treated as having no groups at all, with
     # friction naming what arrived (never a Fail: the seat has already been paid).
@@ -693,17 +755,21 @@ def build_packet(rk, home, rdir, *, lens_generic):
         "lenses_manifest_sha256": hashlib.sha256(
             (rdir / "project" / "lenses.manifest.json").read_bytes()).hexdigest(),
         "lenses": [{"name": l.name, "sha256": l.sha256, "always": l.triggers == "always"} for l in selected],
-        "seats": seat_presets(rk, pjson),
+        "seats": seat_presets(rk, pjson) if seats is None else seats,
     }
+    if cfg is not None:
+        manifest["verify"] = cfg
+        if model is not None:
+            manifest["gather_model_override"] = model
     (packet / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n")
     print(f"packet: {len(entries)} entries, {manifest['total_tokens']} tokens at {packet}")
     return manifest
 
 
 def estimate(rk, rdir, manifest):
-    """What the packet costs per seat kind, and whether it fits. Dollars are an
-    upper bound from every fundi seat's max_cost; claude-kind seats report the
-    token volume they will read instead, since they are not OpenRouter dollars.
+    """What the packet costs per seat kind, and whether it fits. Legacy fundi
+    costs use the seat caps; claim-v1 costs are scenarios rather than bounds
+    because there is no known claim count. Claude-kind seats report input volume.
     A fundi seat whose preset sets no max_cost is uncapped, not free: it is left
     out of the sum and named in `uncapped`, and the bound is null, because a
     number there would be a bound we cannot stand behind.
@@ -720,17 +786,17 @@ def estimate(rk, rdir, manifest):
     design's one hard limit cannot fire for any of them, and the operator must be
     told that rather than have to infer it from a column of nulls.
 
-    Beyond the finder cells and the panel seats, the estimate prices the verifier
-    spawns each expected cluster draws and the claim jobs a panel's "checked:
-    nothing" answers raise. The claim jobs are priced by the kind of the verifier
-    seat that runs each one, like every other row, because a bound that leaves
-    them out is not offered as a bound."""
+    Both estimates include the optional checklist jobs priced by the verifier
+    kind. Claim-v1 separates one merge from the heuristic baseline and the
+    conditional additional votes.
+    """
     pjson = pr_json(rdir)
     seats = manifest["seats"]
     panel = list(pjson["panel"])
     n_lenses = len(manifest["lenses"])
     total = manifest["total_tokens"]
-    names = run_seats(pjson)
+    cfg = manifest.get("verify")
+    names = list(seats) if cfg is not None else run_seats(pjson)
     gather, finder = pjson["gather"], pjson["finder"]
     fan = fanout(pjson, str(rdir / "project" / "pr.json"))
     n_finders = len(finder_lenses(manifest["lenses"], fan))
@@ -752,26 +818,72 @@ def estimate(rk, rdir, manifest):
         fundi_usd += cost * caps
         by_seat[name] = round(by_seat.get(name, 0.0) + cost * caps, 4)
 
-    for name in names:
-        if seats[name]["kind"] != "fundi":
-            continue
-        if name == gather:
-            add(name, 1)
-        elif name == finder:
-            add(name, n_finders)   # one cell per finder lens (x file group when split)
-        elif name in panel:
-            add(name, 1)
-    # Each expected cluster (one per lens, one per panel seat) gets two verifier
-    # spawns, priced at the cheapest capped fundi verify seat.
-    fundi_verify = [n for n in names if n not in (gather, finder)
-                    and n not in panel and seats[n]["kind"] == "fundi"]
-    capped = [n for n in fundi_verify if seats[n]["max_cost"] is not None]
-    for n in fundi_verify:
-        if n not in capped:
-            add(n, 1)   # no cap to multiply: add() only names it in uncapped
-    if capped:
-        cheapest = min(capped, key=lambda n: (seats[n]["max_cost"], n))
-        add(cheapest, 2 * (n_lenses + len(panel)))
+    claude_spawns = 0
+    verify_estimate = None
+    if cfg is None:
+        claude_spawns = sum(seats[n]["kind"] == "claude" for n in names)
+        for name in names:
+            if seats[name]["kind"] != "fundi":
+                continue
+            if name == gather:
+                add(name, 1)
+            elif name == finder:
+                add(name, n_finders)  # one cell per finder lens (x file group when split)
+            elif name in panel:
+                add(name, 1)
+        # Each expected legacy cluster gets two spawns priced at the cheapest capped fundi verifier.
+        fundi_verify = [n for n in names if n not in (gather, finder)
+                        and n not in panel and seats[n]["kind"] == "fundi"]
+        capped = [n for n in fundi_verify if seats[n]["max_cost"] is not None]
+        for n in fundi_verify:
+            if n not in capped:
+                add(n, 1)
+        if capped:
+            cheapest = min(capped, key=lambda n: (seats[n]["max_cost"], n))
+            add(cheapest, 2 * (n_lenses + len(panel)))
+    else:
+        assumed_claims = n_lenses + len(panel)
+        baseline = cfg["per_claim"]
+        if not cfg["compare_base"]:
+            base_check = "disabled"
+        else:
+            base_check = "enabled" if manifest.get("base") and (rdir / "base_tree").is_dir() else "missing-base"
+        # Escalation requires a first introduced vote of a configured severity.
+        escalated = max(baseline, cfg["escalate_to"]) if cfg["escalate"] and base_check == "enabled" else baseline
+        verifiers = list(dict.fromkeys(pjson["verifiers"][seat] for seat in sorted(pjson["verifiers"])))
+
+        def split_votes(start, stop):
+            # Illustrate a seat-kind split by rotating which seat starts each
+            # claim. The actual choices depend on the claims, raisers and votes.
+            return Counter(verifiers[(i + j) % len(verifiers)] for i in range(assumed_claims)
+                           for j in range(min(start, len(verifiers)), min(stop, len(verifiers))))
+
+        baseline_seats = split_votes(0, baseline)
+        extra_seats = split_votes(baseline, escalated)
+        spawns_by_seat = Counter([gather, *panel, MERGE_SEAT]) + Counter({finder: n_finders}) + baseline_seats
+        for name, spawns in spawns_by_seat.items():
+            if seats[name]["kind"] == "fundi":
+                add(name, spawns)
+            else:
+                claude_spawns += spawns
+        extra_fundi = {n: count for n, count in extra_seats.items() if seats[n]["kind"] == "fundi"}
+        extra_claude = sum(count for n, count in extra_seats.items() if seats[n]["kind"] == "claude")
+        extra_usd = (None if any(seats[n]["max_cost"] is None for n in extra_fundi) else
+                     round(sum(seats[n]["max_cost"] * count for n, count in extra_fundi.items()), 4))
+        verify_estimate = {
+            "merge_spawns": 1,
+            "base_check": base_check,
+            "assumed_claims": assumed_claims,
+            "baseline_votes_per_claim": baseline,
+            "baseline_vote_target": assumed_claims * baseline,
+            "baseline_votes_by_seat": dict(baseline_seats),
+            "escalate_on": cfg["escalate"],
+            "escalate_to": cfg["escalate_to"],
+            "additional_votes_if_all_qualify": assumed_claims * (escalated - baseline),
+            "additional_votes_by_seat": dict(extra_seats),
+            "additional_fundi_usd_at_caps": extra_usd,
+            "additional_claude_input_tokens": total * extra_claude,
+        }
 
     # The claim jobs: every panel seat answers every always-on lens, and a
     # "checked: nothing" answer is itself a claim verifiers try to refute (design
@@ -785,24 +897,33 @@ def estimate(rk, rdir, manifest):
     # when it is uncapped), a claude-kind one the packet volume it re-reads.
     n_always = sum(1 for l in manifest["lenses"] if l.get("always"))
     claim_spawns = n_always * max(len(panel) - 1, 0) if fan["verify_claims"] else 0
-    claude_claim = 0
+    checklist_spawns = Counter()
     if claim_spawns:
         for p in panel:
             v = (pjson.get("verifiers") or {}).get(p)
             if not v or v not in seats:
                 continue
+            checklist_spawns[v] += claim_spawns
             if seats[v]["kind"] == "claude":
-                claude_claim += claim_spawns
+                claude_spawns += claim_spawns
             else:
                 add(v, claim_spawns)
 
     claude = [n for n in names if seats[n]["kind"] == "claude"]
     catalog = sdk_windows(rk)
+    if verify_estimate is not None:
+        verify_estimate["checklist_spawns_by_seat"] = dict(checklist_spawns)
+
+    def route(name):
+        override = manifest.get("gather_model_override") if name == gather else None
+        return override or seats[name]["model"]
 
     def window(name):
         """The preset's window if it carries one, else the SDK catalog's, else
         null: no default, because an assumed window is a false claim about fit."""
-        return seats[name]["context_window"] or catalog.get(seats[name]["model"])
+        if name == gather and manifest.get("gather_model_override"):
+            return catalog.get(route(name))
+        return seats[name]["context_window"] or catalog.get(route(name))
 
     blocking, not_reported = [], []
     for name in names:
@@ -810,7 +931,7 @@ def estimate(rk, rdir, manifest):
         if win is None:
             pr_state.append_friction(rdir, {
                 "seat": name, "kind": "context-window",
-                "note": f"seat {name} model {seats[name]['model']}: neither the preset nor the SDK model "
+                "note": f"seat {name} model {route(name)}: neither the preset nor the SDK model "
                         f"catalog reports a context window, so the packet cannot be checked against it"})
             not_reported.append({"seat": name, "reason": "context window not reported"})
         elif total > CONTEXT_FRACTION * win:
@@ -833,9 +954,10 @@ def estimate(rk, rdir, manifest):
                     f"(informational, not blocking)")
     return {
         "total_tokens": total,
-        "fundi": {"usd_upper_bound": None if uncapped else round(fundi_usd, 4),
-                  "label": "upper bound", "by_seat": by_seat, "uncapped": sorted(uncapped)},
-        "claude": {"input_tokens": total * (len(claude) + claude_claim), "seat_count": len(claude),
+        "fundi": {"usd_upper_bound": None if uncapped or cfg is not None else round(fundi_usd, 4),
+                  "label": "upper bound" if cfg is None else "heuristic baseline at seat caps (not a bound)",
+                  **({"usd_baseline_estimate": None if uncapped else round(fundi_usd, 4)} if cfg is not None else {}), "by_seat": by_seat, "uncapped": sorted(uncapped)},
+        "claude": {"input_tokens": total * claude_spawns, "seat_count": len(claude),
                    "seats": claude},
         "seats": {n: {**seats[n], "context_window": window(n)} for n in names},
         "lenses": n_lenses, "panel": len(panel),
@@ -843,6 +965,7 @@ def estimate(rk, rdir, manifest):
         "not_reported": not_reported,
         "fit_checked": fit_checked,
         "fit_note": fit_note,
+        **({"verify": verify_estimate} if verify_estimate is not None else {}),
     }
 
 
@@ -862,7 +985,7 @@ def stage_gather(rk, home, args):
     rdir, run = home.load_run(args.run)
     claim = claim_gather(rdir, run)
     try:
-        manifest = build_packet(rk, home, rdir, lens_generic=LENSES)
+        manifest = build_packet(rk, home, rdir, lens_generic=LENSES, model=getattr(args, "model", None))
         est = estimate(rk, rdir, manifest)
         limit = pr_json(rdir).get("confirm_over_tokens")
         over = limit is not None and manifest["total_tokens"] > limit
@@ -889,12 +1012,25 @@ def stage_gather(rk, home, args):
             release_gather(rdir, claim)
         except Fail as e:
             print(f"gather: could not release the in-progress claim: {e}")
-    bound = est["fundi"]["usd_upper_bound"]
-    print(f"gather: {manifest['total_tokens']} tokens (threshold {limit}), fundi upper bound "
-          f"{'UNKNOWN' if bound is None else f'${bound:.2f}'}, claude {est['claude']['seat_count']} seats "
-          f"x {manifest['total_tokens']} tokens")
+    if "verify" in est:
+        ve = est["verify"]
+        baseline = est["fundi"]["usd_baseline_estimate"]
+        print(f"gather: {manifest['total_tokens']} tokens (threshold {limit}), heuristic only: one merge, "
+              f"{ve['assumed_claims']} assumed claims x {ve['baseline_votes_per_claim']} baseline votes, "
+              f"{ve['additional_votes_if_all_qualify']} additional votes targeted if all claims qualify "
+              f"(escalate to {ve['escalate_to']} on {ve['escalate_on']}); base check: {ve['base_check']}; "
+              f"{sum(ve['checklist_spawns_by_seat'].values())} optional checklist jobs")
+        print(f"gather: fundi baseline {'UNKNOWN' if baseline is None else f'${baseline:.2f}'}, "
+              f"claude baseline {est['claude']['input_tokens']} estimated input tokens; "
+              "no hard cost bound before the claim count is known")
+    else:
+        bound = est["fundi"]["usd_upper_bound"]
+        print(f"gather: {manifest['total_tokens']} tokens (threshold {limit}), fundi upper bound "
+              f"{'UNKNOWN' if bound is None else f'${bound:.2f}'}, claude {est['claude']['seat_count']} seats "
+              f"x {manifest['total_tokens']} tokens")
     for name in est["fundi"]["uncapped"]:
-        print(f"gather: seat {name} sets no max_cost, so the fundi bound is incomplete (not $0)")
+        qualifier = "estimate" if "verify" in est else "bound"
+        print(f"gather: seat {name} sets no max_cost, so the fundi {qualifier} is incomplete (not $0)")
     print(f"gather: {est['fit_note']}")
     for b in est["not_reported"]:
         print(f"gather: seat {b['seat']}: context window not reported, so the packet's fit is not checked "

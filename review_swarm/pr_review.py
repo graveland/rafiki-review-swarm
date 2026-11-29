@@ -26,7 +26,7 @@ import os
 import sys
 import time
 
-from . import pr_state
+from . import pr_gather, pr_state
 from .analysis import hallucination_checks
 from .common import (
     AtCap,
@@ -295,6 +295,8 @@ def collect_child(rk, adir, rdir, tree, mode, job, info, conv, packet_files):
     m = child_metrics(info, conv, set(packet_files))
     m["wall_s"] = round(time.time() - job["spawned_at"], 1)
     m["delivery"] = job["delivery"]
+    if job.get("claim_verify"):
+        m["kind"] = {"prefill": "fundi", "read-list": "claude"}.get(job["delivery"])
     (cdir / "child.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n")
     answer = answer_with_json(conv) if conv else None
     (cdir / "raw.md").write_text(answer or "")
@@ -437,6 +439,26 @@ def stage_review(rk, home, args):
         if j["key"] in jobs:
             raise Fail(f"review child {j['key']!r} is taken; rename the seat")
         jobs[j["key"]] = j
+    model = getattr(args, "model", None)
+    cfg = pr_gather.full_verify_config(prj, mode)
+    if cfg is not None:
+        if model is not None:
+            pr_gather.require_direct_model(model, "review model override")
+        manifest = read_json(rdir / "packet" / "manifest.json", "gather the packet first")
+        if not isinstance(manifest, dict) or manifest.get("verify") != cfg:
+            raise Fail("packet manifest does not match full verify config; gather a new run")
+        frozen = manifest.get("seats")
+        if not isinstance(frozen, dict):
+            raise Fail("packet manifest has no seat policy; gather a new run")
+        selected = dict.fromkeys(j["seat"] for j in jobs.values())
+        live = pr_gather.seat_presets(rk, prj, claim_verify=True, selected=selected)
+        for name, spec in live.items():
+            if spec != frozen.get(name):
+                raise Fail(f"preset {name} does not match the packet manifest; gather a new run")
+            if model is not None:
+                pr_gather.require_direct_model(model, f"review model override for {name}", kind=spec["kind"])
+        for j in jobs.values():
+            j["claim_verify"] = True
     for j in jobs.values():
         j["instruction"] = with_tools(rdir, j["instruction"])
 
@@ -464,7 +486,6 @@ def stage_review(rk, home, args):
         release_review(rdir)
         raise
     timeout = getattr(args, "timeout", DEFAULT_TIMEOUT)
-    model = getattr(args, "model", None)
     tree = run_cwd(run)
     spawned = {}
 

@@ -2,7 +2,7 @@
   "name": "review-pr:gather",
   "description": "PR-review gather seat: picks the definitions and callers/callees a PR review needs, read-only (review-swarm)",
   "kind": "fundi",
-  "model": "openrouter/~deepseek/deepseek-flash-latest",
+  "model": "gptapi/gpt-terra-latest",
   "tools": [
     "read",
     "glob",

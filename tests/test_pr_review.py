@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from review_swarm import pr_review, runs
+from review_swarm import pr_gather, pr_review, runs
 from review_swarm.common import AtCap, Fail
 from tests.conftest import FakeRafiki
 
@@ -780,3 +780,56 @@ def test_every_review_seat_is_told_the_project_s_tools_before_its_answer_contrac
         text = s["instruction"]
         assert "TOOLS AVAILABLE FOR THIS PROJECT:\nUse mcp__codescan__code_search on tree code.proj." in text
         assert text.index("TOOLS AVAILABLE") < text.rindex("Answer with ONE final message")
+
+
+@pytest.fixture
+def opted_in_review(fake_rafiki, tmp_path):
+    home, rdir = make_run(tmp_path)
+    config = rdir / "project" / "pr.json"
+    doc = {**json.loads(config.read_text()), "verify": {}}
+    config.write_text(json.dumps(doc))
+    # These jobs all use the fundi runtime, which accepts a direct GPT override.
+    fake_rafiki.presets = {
+        seat: {"kind": "fundi", "model": "gptapi/gpt-sol-latest"} for seat in SEATS
+    }
+    seats = pr_gather.seat_presets(fake_rafiki, doc, claim_verify=True, selected=SEATS)
+    (rdir / "packet" / "manifest.json").write_text(json.dumps({
+        "verify": pr_gather.full_verify_config(doc, "pr"), "seats": seats,
+    }))
+    return home, rdir
+
+
+@pytest.mark.parametrize("model", ["openrouter/openai/gpt-5.6-sol", "alias", "other/model", "gptapi/"])
+def test_opted_in_review_rejects_an_unknown_or_nondirect_override_before_spawn(
+        fake_rafiki, opted_in_review, model):
+    home, rdir = opted_in_review
+    with pytest.raises(Fail, match="review model override.*expected a direct"):
+        pr_review.stage_review(fake_rafiki, home, args(model=model))
+    assert fake_rafiki.seat_spawns == []
+    assert not (rdir / "review").exists()
+
+
+@pytest.mark.parametrize("model,match", [("gptapi/gpt-astra-latest", "packet manifest"),
+                                         ("openrouter/other/model", "expected a direct")])
+def test_opted_in_review_refuses_live_route_drift_even_with_an_override(
+        fake_rafiki, opted_in_review, model, match):
+    home, _ = opted_in_review
+    fake_rafiki.presets["review-pr:finder"]["model"] = model
+    with pytest.raises(Fail, match=match):
+        pr_review.stage_review(fake_rafiki, home, args(model="gptapi/gpt-terra-latest"))
+    assert fake_rafiki.seat_spawns == []
+
+
+def test_opted_in_review_keeps_the_actual_child_model_for_verification(
+        fake_rafiki, opted_in_review, monkeypatch):
+    home, rdir = opted_in_review
+    model = "gptapi/gpt-terra-latest"
+    child_info = fake_rafiki.child_info
+    monkeypatch.setattr(fake_rafiki, "child_info", lambda cid: {**child_info(cid), "model": model})
+    scripted(fake_rafiki, **{"finder-": FINDER_HIT, "panel-": PANEL_HIT})
+    pr_review.stage_review(fake_rafiki, home, args(model=model))
+    assert fake_rafiki.seat_spawns and all(s["model"] == model for s in fake_rafiki.seat_spawns)
+    metrics = json.loads((rdir / "review" / "01" / "finder-liveness" / "child.json").read_text())
+    assert metrics["model"] == model and metrics["kind"] == "fundi"
+    manifest = json.loads((rdir / "packet" / "manifest.json").read_text())
+    assert manifest["seats"]["review-pr:finder"]["model"] == "gptapi/gpt-sol-latest"
