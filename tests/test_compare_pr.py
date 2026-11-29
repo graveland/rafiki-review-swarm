@@ -378,3 +378,162 @@ def test_only_the_graded_attempts_spend_and_friction_count(tmp_path):
     assert row["review"] == "02" and row["verify"] == "01"
     assert row["fundi_dollars"] == 0.75 and row["children"] == 2
     assert row["friction"] == 3 and row["friction_untagged"] == 1
+
+
+def write_jsonl(path, rows):
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def write_claim_attempt(vdir, blocks, *, review="01", seats=None, config=None):
+    from review_swarm.pr_claims import FORMAT, snapshot_rows
+
+    vdir.mkdir(parents=True, exist_ok=True)
+    (vdir / "state.json").write_text(json.dumps({
+        "format": FORMAT, "stage": "lite", "review": review,
+        "source": f"review/{review}/candidates.jsonl", "seats": seats or {}, "config": config or {},
+    }))
+    raw, claims, verdicts = [], [], []
+    blocks = list(blocks)
+    for i, (outcome, severity, members) in enumerate(blocks, 1):
+        top = members[0]
+        ids = [f"R{j:06d}" for j in range(len(raw) + 1, len(raw) + len(members) + 1)]
+        raw.extend(members)
+        claim = {"id": f"C{i:02d}", "title": top["title"], "file": top["file"], "line": top["line"],
+                 "mechanism": "wrong counter", "consequence": "extra work", "members": ids,
+                 "representative": ids[0], "fallback": False}
+        claims.append(claim)
+        verdicts.append({**{k: v for k, v in claim.items() if k != "fallback"}, "format": FORMAT,
+                         "verdict": outcome, "severity": severity, "raised_severity": "S2", "sources": [],
+                         "raised_by": [], "votes": [], "same_family": False, "family_fallback": False})
+    (vdir / "merge.json").write_text(json.dumps({"format": FORMAT, "rows": snapshot_rows(raw, []),
+                                                "claims": claims, "notes": []}))
+    write_jsonl(vdir / "verdicts.jsonl", verdicts)
+    return raw
+
+
+def test_claim_metrics_use_exact_members_and_separate_classification(tmp_path):
+    run_id = "20260101-000001"
+
+    def case(slug, case, title, outcome, **extra):
+        return dict(gold_entry(slug, titles=(title,)), case=case, base="b" * 8,
+                    expected_verdict=outcome, **extra)
+
+    gold = [gold_entry("positive", titles=("introduced member",)),
+            case("bad", "C", "coincidental", "not-real"),
+            case("old", "D", "pre-existing issue", "pre-existing"),
+            case("bad", "S2-30", "different historical title", "not-real"),
+            case("old", "S2-53", "another old issue title", "pre-existing"),
+            case("missing", "F", "unreported", "introduced"),
+            dict(case("unproven", "B", "maybe", "introduced"), locations=["pkg/b.go:100"]),
+            dict(case("disputed", "A", "disputed", "introduced"), locations=["pkg/c.go:100"]),
+            dict(case("different-base", "G", "wrong base", "introduced"), base="abcd")]
+    home = make_home(tmp_path, gold)
+    rdir = make_run(home, run_id, packet_manifest=manifest(),
+                    grades=[{"issue": "verify/02/C02", "grade": "real", "disposition": "disagree"},
+                            {"issue": "verify/01/C02", "grade": "real"}],
+                    children=[("review", "01", "abandoned", child(GATHER, cost=9)),
+                              ("review", "03", "gather", dict(child(GATHER, cost=0), child_id="g1")),
+                              ("verify", "02", "dup", dict(child(GATHER, cost=0), child_id="g1")),
+                              ("verify", "02", "new", child("verifier", cost=None, tin=10, tout=5))],
+                    friction=[{"stage": "lite", "attempt": n} for n in ["01", "02", "03"]] +
+                             [{"stage": "verify-pr", "attempt": n} for n in ["02", "03"]])
+
+    def finding(title, file="pkg/a.go"):
+        return member(file, 100, "confirmed", title)
+
+    vdir = rdir / "verify" / "02"
+    write_claim_attempt(vdir, [
+        ("introduced", "S2", [finding("headline", "elsewhere.go"), finding("introduced member")]),
+        ("introduced", "S3", [finding("coincidental")]),
+        ("pre-existing", "S2", [finding("pre-existing issue")]),
+        ("not-real", "none", [finding("no match", "elsewhere.go")]),
+        ("unproven", "none", [finding("maybe", "pkg/b.go")]),
+        ("contested", "none", [finding("disputed", "pkg/c.go")]),
+    ], review="03", seats={"verifier": {"kind": "claude", "version": 4}})
+    r = one_row(home, run_id)
+    assert r["format"] == "claim-v1"
+    assert r["review"] == "03" and r["friction"] == 2
+    assert r["verdict_counts"] == {"introduced": 2, "pre-existing": 1, "not-real": 1, "unproven": 1,
+                                   "contested": 1}
+    assert r["raw_rows"] == 7 and r["distinct_claims"] == 6
+    assert r["precision_numerator"] == 1 and r["precision_denominator"] == 2
+    assert r["gold_detected"] == ["positive"] and r["recall"] == 0.25
+    assert "confirmed_rows" not in r
+    assert r["all_child_dollars"] is None and r["all_child_missing_cost"] == 1 and r["all_child_count"] == 2
+    assert r["fundi_dollars"] == 0 and r["claude_tokens"] == 15
+    cases = {c["case"]: c for c in r["classification"]}
+    assert cases["C"]["observed"] == ["introduced"] and cases["S2-30"]["observed"] == ["introduced"]
+    assert cases["D"]["observed"] == ["pre-existing"] == cases["S2-53"]["observed"]
+    assert cases["F"]["status"] == "missing" and "G" not in cases
+    p = vdir / "new" / "child.json"
+    p.write_text(json.dumps(child("verifier", cost=0, tin=10, tout=5)))
+    assert one_row(home, run_id)["all_child_dollars"] == 0
+
+
+def test_empty_claim_attempt_is_measured_and_missing_verdict_is_corruption(tmp_path):
+    home = make_home(tmp_path, [gold_entry("positive")])
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id, packet_manifest=manifest())
+    vdir = rdir / "verify" / "01"
+    write_claim_attempt(vdir, [])
+    r = one_row(home, run_id)
+    assert r["recall"] == 0 and r["precision"] is None and r["raw_rows"] == r["distinct_claims"] == 0
+    assert set(r["verdict_counts"].values()) == {0} and len(r["verdict_counts"]) == 5
+    (vdir / "verdicts.jsonl").unlink()
+    with pytest.raises(Fail, match="verdicts.jsonl"):
+        one_row(home, run_id)
+
+
+def test_unknown_attempt_format_fails_even_without_verdicts(tmp_path):
+    home = make_home(tmp_path)
+    run_id = "20260101-000001"
+    vdir = make_run(home, run_id) / "verify" / "01"
+    vdir.mkdir(parents=True)
+    (vdir / "state.json").write_text('{"format":"future"}')
+    with pytest.raises(Fail, match="state.json.*unknown verify format"):
+        one_row(home, run_id)
+
+
+def test_claim_config_versions_and_effective_options_do_not_change_legacy_label(tmp_path):
+    home = make_home(tmp_path)
+    m = manifest()
+    for i, version, budget in ((0, None, None), (1, 1, 1), (2, 2, 1), (3, 2, 2)):
+        rdir = make_run(home, f"20260101-00000{i}", packet_manifest=m)
+        if version:
+            write_claim_attempt(rdir / "verify" / "01", [], config={"per_claim": budget},
+                                seats={"review-merge:merge": {"version": version}})
+    rows = analysis.compare_pr(home, [f"20260101-00000{i}" for i in range(4)])
+    assert rows[0]["config"] == analysis.config_label(m)
+    assert len({r["config"] for r in rows}) == 4
+
+
+def test_legacy_lite_pre_existing_gold_does_not_boost_confirmed_precision(tmp_path):
+    gold = [dict(gold_entry("pre-existing"), expected_verdict="pre-existing", base="bbbbbbbb")]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id, verdicts=verdict_rows([
+        ("pkg/a.go:3", "confirmed", [member("pkg/a.go", 100, "confirmed")]),
+    ]))
+    (rdir / "verify" / "01" / "state.json").write_text('{"stage":"lite","review":"01"}')
+    row = one_row(home, run_id)
+    assert row["format"] == "legacy" and row["confirmed_rows"] == 1
+    assert row["precision"] == 0 and row["gold_matched"] == [] and row["gold_real"] == 0
+
+
+def test_location_only_and_conflicting_members_do_not_establish_claim_identity(tmp_path):
+    home = make_home(tmp_path, [gold_entry("alpha", titles=("Exact alpha",)),
+                                gold_entry("beta", grade="wrong", titles=("Exact beta",),
+                                           locations=("other.go:100",))])
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id)
+    vdir = rdir / "verify" / "01"
+    write_claim_attempt(vdir, [
+        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "Unrelated title")]),
+        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "Exact alpha"),
+                              member("other.go", 100, "confirmed", "Exact beta")]),
+    ])
+    row = one_row(home, run_id)
+    assert row["precision"] is None and row["recall"] == 0
+    assert row["introduced_without_grade_or_exact_gold"] == 2
+    assert row["alignment_suggestions"]["C01"]["nearby"] == {"alpha": ["R000001"]}
+    assert row["alignment_suggestions"]["C02"]["ambiguous"]

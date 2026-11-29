@@ -71,3 +71,32 @@ def test_set_disposition_refuses_a_sheet_it_cannot_parse(tmp_path):
         analysis.set_disposition(tmp_path, "src/a.py:0", "agree")
     # The sheet a human already wrote is left exactly as it was found.
     assert (tmp_path / "grades.jsonl").read_text() == "{not json\n"
+
+
+def test_claim_grade_is_attempt_scoped_and_preserves_human_annotations(tmp_path):
+    from types import SimpleNamespace
+
+    from tests.test_compare_pr import gold_entry, make_home, make_run, member, write_claim_attempt
+
+    home = make_home(tmp_path, [gold_entry("positive", titles=("one",))])
+    run_id = "20260101-000001"
+    old = {"issue": "verify/01/C01", "grade": "wrong", "note": "human", "disposition": "disagree"}
+    other = {"issue": "legacy:0", "grade": "real", "extra": "keep"}
+    rdir = make_run(home, run_id, grades=[old, other])
+    blocks = [("unproven", "none", [member("pkg/a.go", 100, "confirmed", "one")]),
+              ("not-real", "none", [member("pkg/a.go", 100, "confirmed", "two")])]
+    for nn in ("01", "02"):
+        write_claim_attempt(rdir / "verify" / nn, blocks)
+    analysis.grade(home, SimpleNamespace(run=run_id, verify="02"))
+    first = {g["issue"]: g for g in analysis.sheet_records(rdir)}
+    assert first[old["issue"]] == old and first[other["issue"]] == other
+    assert first["verify/02/C01"]["grade"] == "real"
+    assert first["verify/02/C01"]["expected_verdict"] == "introduced"
+    assert first["verify/02/C01"]["actual_verdict"] == "unproven"
+    assert first["verify/02/C02"]["actual_verdict"] == "not-real"
+    analysis.set_disposition(rdir, "verify/02/C01", "need-info", "new note")
+    analysis.grade(home, SimpleNamespace(run=run_id, verify="01,02"))
+    result = {g["issue"]: g for g in analysis.sheet_records(rdir)}
+    assert result[old["issue"]]["grade"] == "wrong" and result[old["issue"]]["note"] == "human"
+    assert result["verify/02/C01"]["disposition"] == "need-info"
+    assert result["verify/02/C01"]["note"] == "new note" and len(result) == 5

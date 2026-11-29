@@ -3,8 +3,10 @@ import datetime
 import hashlib
 import itertools
 import json
+import math
 import re
 
+from . import pr_claims
 from .common import Fail
 from .runs import run_cwd
 from .stages import validate_map
@@ -73,9 +75,16 @@ def gold_match(cluster, gold, window=30):
 
 
 def grade(home, args):
-    """One grading sheet across verify attempts: findings clustered by file +
-    30-line bucket (across concerns and variants), graded once per cluster."""
+    """One grading sheet across attempts, keyed by claim or legacy audit bucket."""
     rdir, run = home.load_run(args.run)
+    selected = list(dict.fromkeys(nn.strip() for nn in args.verify.split(",")))
+    if any(not nn.isdecimal() for nn in selected):
+        raise Fail(f"{rdir / 'verify'}: expected numeric attempt names")
+    states = {nn: verify_attempt_state(rdir / "verify" / nn) for nn in selected}
+    if any(st.get("format") == pr_claims.FORMAT for st in states.values()):
+        if not all(st.get("format") == pr_claims.FORMAT for st in states.values()):
+            raise Fail("grade claim-v1 and legacy attempts separately")
+        return grade_claims(home, rdir, run, selected)
     vds = verify_dirs(rdir, args.verify)
     clusters = {}
     for vd in vds:
@@ -112,7 +121,7 @@ def grade(home, args):
         print(f"gold {ref}: {auto} cluster(s) matched a known bug; the rest need grading")
     ordered = sorted(clusters.values(), key=lambda c: c["issue"])
     with gfile.open("w") as fh:
-        for c in ordered:
+        for c in [*ordered, *(v for k, v in old.items() if k not in clusters)]:
             fh.write(json.dumps(c) + "\n")
     lines = [f"# Grading sheet: run {run['run_id']}, verify {args.verify}", "",
              ("Grade each ISSUE once in grades.jsonl: set \"grade\" to real | nit | wrong | mixed "
@@ -345,7 +354,7 @@ def member_gold(member, gold):
     return gold_match({"issue": issue_key(m), "findings": [m]}, gold)
 
 
-def config_label(manifest):
+def config_label(manifest, verify_state=None):
     """The configuration a PR run reviewed under, as 12 hex characters: sha256
     over the sorted lens sha256s the packet recorded plus the sorted resolved
     `{seat: version}` from the same manifest. Two runs of the same lenses and the
@@ -363,6 +372,10 @@ def config_label(manifest):
         preset = seats[name] if isinstance(seats[name], dict) else {}
         versions[str(name)] = preset.get("version")
     payload = {"lenses": lens_shas, "seats": versions}
+    if verify_state is not None:
+        payload["verify"] = {"format": verify_state["format"], "config": verify_state["config"],
+                             "seats": {name: seat.get("version")
+                                       for name, seat in verify_state["seats"].items()}}
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
 
 
@@ -378,20 +391,29 @@ def read_json_or_none(path, what):
         raise Fail(f"{path}: {what}: {e}") from e
 
 
-def read_gold(pdir):
-    """Every entry the project's gold sets name, in file order. A line that does
-    not parse stops the comparison: gold is the answer key, and skipping a row
-    would change recall silently."""
+def read_object_rows(path):
+    """Read JSONL records, retaining duplicate rows and reporting their source on errors."""
+    try:
+        lines = path.read_text().splitlines()
+    except (OSError, UnicodeError) as e:
+        raise Fail(f"{path}: {e}") from e
     out = []
-    for f in sorted((pdir / "gold").glob("*.jsonl")):
-        for n, line in enumerate(f.open(), 1):
-            if not line.strip():
-                continue
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError as e:
-                raise Fail(f"{f}:{n}: {e}") from e
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as e:
+            raise Fail(f"{path}:{n}: {e}") from e
+        if not isinstance(row, dict):
+            raise Fail(f"{path}:{n}: expected an object")
+        out.append(row)
     return out
+
+
+def read_gold(pdir):
+    return [row for path in sorted((pdir / "gold").glob("*.jsonl"))
+            for row in read_object_rows(path)]
 
 
 def gold_for_head(gold, head):
@@ -405,28 +427,68 @@ def gold_for_head(gold, head):
             if str(e.get("commit") or "") and (h == str(e["commit"]) or h.startswith(str(e["commit"])))]
 
 
+def verify_attempt_state(vdir):
+    path = vdir / "state.json"
+    state = read_json_or_none(path, "the verify state")
+    if not path.exists():
+        state = {}
+    if not isinstance(state, dict):
+        raise Fail(f"{path}: expected an object")
+    if "format" not in state:
+        if (vdir / "merge.json").exists():
+            raise Fail(f"{path}: merge.json requires a verify format marker")
+        return state
+    if state["format"] != pr_claims.FORMAT:
+        raise Fail(f"{path}: unknown verify format {state['format']!r}")
+    review = state.get("review")
+    if (not isinstance(review, str) or not review.isdecimal()
+            or state.get("source") != f"review/{review}/candidates.jsonl"
+            or state.get("stage") not in ("lite", "verify-pr")
+            or not isinstance(state.get("config"), dict)
+            or not isinstance(state.get("seats"), dict)
+            or any(not isinstance(seat, dict) for seat in state["seats"].values())):
+        raise Fail(f"{path}: invalid claim-v1 verify state")
+    return state
+
+
+def claim_rows(vdir):
+    try:
+        return pr_claims.load_claim_rows(vdir)
+    except ValueError as e:
+        raise Fail(str(e)) from e
+
+
+def latest_attempt(rdir):
+    attempts = sorted((p for p in (rdir / "verify").glob("*")
+                       if p.is_dir() and p.name.isdecimal()), key=lambda p: int(p.name), reverse=True)
+    for vdir in attempts:
+        if (vdir / "verdicts.jsonl").exists() or (vdir / "merge.json").exists():
+            return vdir
+        # A marked attempt must not become an older attempt's measured recall.
+        if (vdir / "state.json").exists() and verify_attempt_state(vdir).get("format"):
+            return vdir
+    return None
+
+
+def read_verify_attempt(vdir):
+    state = verify_attempt_state(vdir)
+    if state.get("format") == pr_claims.FORMAT:
+        rows, raw = claim_rows(vdir)
+        return state, rows, raw
+    path = vdir / "verdicts.jsonl"
+    rows = read_object_rows(path)
+    for row in rows:
+        if not isinstance(row.get("members"), list):
+            raise Fail(f"{path}: a verdict row must have a members list")
+        if "format" in row or any(not isinstance(member, dict) for member in row["members"]):
+            raise Fail(f"{path}: marked verdict or non-object member without a claim-v1 verify state")
+    return state, rows, {}
+
+
 def latest_verdicts(rdir):
-    """(attempt name, verdict rows) for the newest verify attempt that wrote
-    verdicts.jsonl, or (None, []). A rerun makes a new attempt and a finished run
-    is never edited, so the newest attempt is what the run currently shows."""
-    attempts = sorted(p for p in (rdir / "verify").glob("*")
-                      if p.is_dir() and (p / "verdicts.jsonl").exists())
-    if not attempts:
-        return None, []
-    vdir = attempts[-1]
-    rows = []
-    for n, line in enumerate((vdir / "verdicts.jsonl").open(), 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as e:
-            raise Fail(f"{vdir / 'verdicts.jsonl'}:{n}: {e}") from e
-        if not isinstance(row, dict) or not isinstance(row.get("members"), list):
-            raise Fail(f"{vdir / 'verdicts.jsonl'}:{n}: a verdict row must be an object with a members "
-                       f"list, got {type(row).__name__}: {json.dumps(row)[:200]}")
-        rows.append(row)
-    return vdir.name, rows
+    """(attempt name, verdict rows) for the selected verify artifact."""
+    vdir = latest_attempt(rdir)
+    return (vdir.name, read_verify_attempt(vdir)[1]) if vdir is not None else (None, [])
 
 
 # The triage outcomes a human records against a finding (design section 7). They
@@ -531,9 +593,8 @@ def graded_chain(rdir, verify_attempt):
     return {"review": attempts[-1]} if attempts else {}
 
 
-def run_spend(rdir, manifest, chain):
-    """(fundi dollars, claude-kind tokens, children of an unrecorded kind) over
-    the children of the graded chain's attempts (see graded_chain). A child's
+def run_spend(rdir, manifest, chain, verify_state=None):
+    """Spend of the selected review and verify attempts. A child's
     kind comes from the packet manifest's resolved seats, read exactly as the run
     report reads them.
 
@@ -544,6 +605,9 @@ def run_spend(rdir, manifest, chain):
     so both readers give one answer for one child. A named preset with no kind is a
     fundi seat, which is how the stages spawn it.
 
+    The all-child total counts both kinds and unclassified children, once per
+    recorded child ID, and is null if any cost is missing or no child was recorded.
+
     A child that reported no cost is not a child that cost nothing: it
     is counted in `children_no_cost` and its missing dollars are not in the sum,
     and the total stays None when no fundi child reported one at all. Tokens are
@@ -551,7 +615,8 @@ def run_spend(rdir, manifest, chain):
     tokens are what it read and wrote, which is not priced in fundi dollars.
     """
     seats = manifest.get("seats") if isinstance(manifest, dict) else None
-    by_name = seats if isinstance(seats, dict) else {}
+    by_name = {**(verify_state or {}).get("seats", {}), **(seats if isinstance(seats, dict) else {})}
+    all_costs = {}
     usd, tokens, no_cost, unknown = 0.0, 0, 0, 0
     fundi_reported = claude_reported = 0
     children = []
@@ -562,6 +627,17 @@ def run_spend(rdir, manifest, chain):
             child = json.loads(cj.read_text())
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
             raise Fail(f"{cj}: child metrics: {e}") from e
+        if not isinstance(child, dict):
+            raise Fail(f"{cj}: child metrics must be an object")
+        kid = child.get("child_id")
+        key = kid if isinstance(kid, str) and kid else cj
+        cost = _number(child.get("cost_usd"))
+        if cost is not None and (cost < 0 or not math.isfinite(cost)):
+            cost = None
+        prev = all_costs.get(key)
+        if prev is not None and cost is not None and prev != cost:
+            raise Fail(f"{cj}: conflicting cost for child {kid}")
+        all_costs[key] = prev if prev is not None else cost
         preset = str(child.get("preset") or "")
         row = by_name.get(preset)
         if not isinstance(row, dict):
@@ -581,7 +657,11 @@ def run_spend(rdir, manifest, chain):
             else:
                 usd += cost
                 fundi_reported += 1
+    missing = sum(cost is None for cost in all_costs.values())
     return {
+        "all_child_dollars": math.fsum(all_costs.values()) if all_costs and not missing else None,
+        "all_child_missing_cost": missing,
+        "all_child_count": len(all_costs),
         "fundi_dollars": round(usd, 4) if fundi_reported else None,
         "claude_tokens": tokens if claude_reported else None,
         "children": len(children),
@@ -592,7 +672,7 @@ def run_spend(rdir, manifest, chain):
 
 # friction.jsonl tags each entry with the stage it came from; the stage name
 # differs from its attempt directory for verify.
-FRICTION_STAGE_DIR = {"review": "review", "verify-pr": "verify"}
+FRICTION_STAGE_DIR = {"review": "review", "lite": "review", "verify-pr": "verify"}
 
 
 def friction_count(rdir, chain):
@@ -615,9 +695,162 @@ def friction_count(rdir, chain):
         stage = row.get("stage") if isinstance(row, dict) else None
         if not stage:
             untagged += 1
-        elif stage == "gather" or chain.get(FRICTION_STAGE_DIR.get(stage, "")) == row.get("attempt"):
+        elif stage == "gather" or (row.get("attempt") is not None
+                                   and chain.get(FRICTION_STAGE_DIR.get(stage, "")) == row["attempt"]):
             graded += 1
     return graded, untagged
+
+
+def expected_verdict(entry):
+    if "expected_verdict" in entry:
+        return entry["expected_verdict"]
+    return "introduced" if entry.get("grade") in REAL_GRADES else None
+
+
+def project_gold(home, rdir, run):
+    name = (run.get("project") or {}).get("name") if isinstance(run.get("project"), dict) else None
+    if not name:
+        raise Fail(f"{rdir / 'run.json'}: no project name, so no gold set to compare against")
+    entries = gold_for_head(read_gold(home.project_dir(name, run.get("target"))), run.get("head"))
+    base = str(run.get("base") or "")
+    return name, [e for e in entries if "base" not in e or (e["base"] and base.startswith(str(e["base"])))]
+
+
+def claim_key(attempt, claim_id):
+    return f"verify/{attempt}/{claim_id}"
+
+
+def propose_alignment(verdicts, raw, gold):
+    """Exact member identities nominate a slug; proximity alone is a suggestion."""
+    by_slug = {}
+    for e in gold:
+        if e.get("bug"):
+            by_slug.setdefault(e["bug"], []).append(e)
+    out = {}
+    for claim in verdicts:
+        exact, nearby = {}, {}
+        for rid in claim["members"]:
+            member = raw[rid]
+            title = " ".join(str(member.get("title") or "").casefold().split())
+            direct = set()
+            for slug, entries in by_slug.items():
+                for e in entries:
+                    fingerprints = [e.get("fingerprint"), *e.get("fingerprints", []), *e.get("ids", [])]
+                    if (member["id"] and member["id"] in fingerprints) or (title and any(
+                            title == " ".join(t.casefold().split()) for t in e.get("titles", []))):
+                        direct.add(slug)
+                        break
+            for slug in direct:
+                exact.setdefault(slug, []).append(rid)
+            # An exact match on this member takes precedence over its neighbors.
+            if not direct:
+                candidates = {slug for slug, entries in by_slug.items() if any(
+                    member_gold(member, [e]) is not None for e in entries)}
+                if len(candidates) > 1:
+                    best = member_gold(member, [e for slug in candidates for e in by_slug[slug]])
+                    if best is not None:
+                        candidates = {best["bug"]}
+                for slug in candidates:
+                    nearby.setdefault(slug, []).append(rid)
+        slug = next(iter(exact)) if len(exact) == 1 and nearby.keys() <= exact.keys() else None
+        out[claim["id"]] = {"bug": slug, "exact": exact, "nearby": nearby,
+                            "ambiguous": len(exact.keys() | nearby.keys()) > 1}
+    return by_slug, out
+
+
+def claim_comparison(attempt, verdicts, raw, gold, records):
+    by_slug, proposals = propose_alignment(verdicts, raw, gold)
+    positives = {slug for slug, entries in by_slug.items()
+                 if {expected_verdict(e) for e in entries} == {"introduced"}}
+    counts = dict.fromkeys((*pr_claims.VOTE_VERDICTS, "contested"), 0)
+    matched, detected = set(), set()
+    numerator = evidence = 0
+    for claim in verdicts:
+        cid, actual = claim["id"], claim["verdict"]
+        counts[actual] += 1
+        proposal = proposals[cid]
+        slug = proposal["bug"]
+        if slug:
+            matched.add(slug)
+        if actual != "introduced":
+            continue
+        record = records.get(claim_key(attempt, cid), {})
+        human_grade = record.get("grade") if not str(record.get("graded_by", "")).startswith("gold:") else None
+        known = bool(slug or human_grade)
+        evidence += known
+        if not proposal["ambiguous"] and (slug in positives or (
+                not slug and not proposal["nearby"] and human_grade in REAL_GRADES
+                and record.get("expected_verdict", "introduced") == "introduced")):
+            if record.get("grade") and record["grade"] not in REAL_GRADES:
+                continue
+            numerator += 1
+            if slug:
+                detected.add(slug)
+    classification = []
+    for e in gold:
+        slug = e.get("bug")
+        hits = [c for c in verdicts if proposals[c["id"]]["bug"] == slug and slug]
+        suggestions = [c["id"] for c in verdicts
+                       if slug in proposals[c["id"]]["exact"] or slug in proposals[c["id"]]["nearby"]]
+        expected_for_slug = {expected_verdict(entry) for entry in by_slug.get(slug, [])}
+        ambiguous = bool(set(suggestions) - {c["id"] for c in hits}) or (bool(hits) and len(expected_for_slug) > 1)
+        observed = sorted({c["verdict"] for c in hits})
+        classification.append({"case": e.get("case") or slug, "bug": slug, "stratum": e.get("stratum"),
+                               "expected": expected_verdict(e), "observed": observed,
+                               "claim_ids": [c["id"] for c in hits], "suggestions": suggestions,
+                               "observed_by_claim": {c["id"]: c["verdict"] for c in hits},
+                               "status": "ambiguous" if ambiguous else "missing" if not hits else
+                               "split" if len(hits) > 1 else "matched"})
+    m = counts["introduced"]
+    correct = sum(c["status"] not in ("missing", "ambiguous") and c["observed"] == [c["expected"]]
+                  for c in classification if c["expected"] is not None)
+    measured_cases = sum(e["expected"] is not None for e in classification)
+    return {"format": pr_claims.FORMAT, "verdict_counts": counts, "raw_rows": len(raw),
+            "distinct_claims": len(verdicts), "gold_entries": len(gold), "gold_real": len(positives),
+            "gold_matched": sorted(matched), "gold_detected": sorted(detected),
+            "recall": round(len(detected) / len(positives), 4) if positives else None,
+            "precision": round(numerator / m, 4) if m and evidence else None,
+            "precision_numerator": numerator, "precision_denominator": m,
+            "introduced_with_grade_or_exact_gold": evidence,
+            "introduced_without_grade_or_exact_gold": m - evidence,
+            "classification": classification, "classification_correct": correct,
+            "classification_basis": "exact member alignments proposed for human review",
+            "classification_accuracy": round(correct / measured_cases, 4) if measured_cases else None,
+            "alignment_suggestions": proposals}
+
+
+def grade_claims(home, rdir, run, attempts):
+    _, gold = project_gold(home, rdir, run)
+    records = {g["issue"]: g for g in sheet_records(rdir)}
+    lines = [f"# Grading sheet: run {run['run_id']}, verify {','.join(attempts)}", "",
+             'Grade each claim once: set "grade" to real | nit | wrong | mixed in grades.jsonl.',
+             "Gold alignments are proposals; check the member mechanism and consequence.", ""]
+    for attempt in attempts:
+        verdicts, raw = claim_rows(rdir / "verify" / attempt)
+        by_slug, proposed = propose_alignment(verdicts, raw, gold)
+        for claim in verdicts:
+            cid = claim["id"]
+            key = claim_key(attempt, cid)
+            hit = proposed[cid]
+            entries = by_slug.get(hit["bug"], [])
+            expected = {expected_verdict(e) for e in entries}
+            expected = next(iter(expected)) if len(expected) == 1 else None
+            previous = records.get(key, {})
+            rec = {"issue": key, "grade": "", "note": "", "expected_verdict": expected}
+            if entries and expected is not None and not previous.get("grade"):
+                rec.update({"grade": entries[0].get("grade", ""), "bug": hit["bug"],
+                            "graded_by": f"gold:{entries[0].get('ref') or run.get('head')}"})
+            rec.update(previous)
+            rec.update({"actual_verdict": claim["verdict"], "gold_expected_verdict": expected,
+                        "gold_cases": [e.get("case") or e["bug"] for e in entries], "alignment": hit,
+                        "title": claim["title"], "members": claim["members"], "fallback": claim["fallback"]})
+            records[key] = rec
+            lines += [f"## {key}  grade: {rec['grade'] or '___'}",
+                      f"- {claim['verdict']} / expected {rec['expected_verdict'] or '?'}: {claim['title']}",
+                      f"- Proposed member matches: {json.dumps(hit, sort_keys=True)}", ""]
+    (rdir / "grades.jsonl").write_text("".join(json.dumps(records[k]) + "\n" for k in sorted(records)))
+    (rdir / "grades.md").write_text("\n".join(lines))
+    print(f"grade in: {rdir / 'grades.jsonl'}   (readable: {rdir / 'grades.md'})")
 
 
 def compare_pr(home, runs) -> list[dict]:
@@ -636,42 +869,44 @@ def compare_pr(home, runs) -> list[dict]:
     rows = []
     for run_id in runs:
         rdir, run = home.load_run(run_id)
-        name = (run.get("project") or {}).get("name") if isinstance(run.get("project"), dict) else None
-        if not name:
-            raise Fail(f"{rdir / 'run.json'}: no project name, so no gold set to compare against")
+        name, gold = project_gold(home, rdir, run)
         manifest = read_json_or_none(rdir / "packet" / "manifest.json", "the packet manifest")
-        gold = gold_for_head(read_gold(home.project_dir(name, run.get("target"))), run.get("head"))
-        real = [e for e in gold if str(e.get("grade") or "") in REAL_GRADES]
+        vdir = latest_attempt(rdir)
+        attempt = vdir.name if vdir is not None else None
+        vst, vrows, raw = read_verify_attempt(vdir) if vdir is not None else ({}, [], {})
+        chain = graded_chain(rdir, attempt)
+        friction, friction_untagged = friction_count(rdir, chain)
+        is_claim = vst.get("format") == pr_claims.FORMAT
+        spend = run_spend(rdir, manifest, chain, vst if is_claim else None)
+        shared = {"run": run_id, "project": name, "mode": run.get("mode"),
+                  "head": run.get("head"), "base": run.get("base"), "verify": attempt,
+                  "review": chain.get("review"), "friction": friction, "friction_untagged": friction_untagged,
+                  **spend}
+        if is_claim:
+            records = {g["issue"]: g for g in sheet_records(rdir)}
+            rows.append({**shared, "config": config_label(manifest or {}, vst),
+                         **claim_comparison(attempt, vrows, raw, gold, records)})
+            continue
+        positive_gold = [e for e in gold if "expected_verdict" not in e or expected_verdict(e) == "introduced"]
+        real = [e for e in positive_gold if str(e.get("grade") or "") in REAL_GRADES]
         real_slugs = {str(e.get("bug")) for e in real}
-        attempt, vrows = latest_verdicts(rdir)
         grades = grades_by_issue(rdir)
         matched, confirmed, confirmed_real = set(), 0, 0
         for row in vrows:
             hits = [h for h in (member_gold(m, gold) for m in row["members"]
-                                if str(m.get("verdict") or "") in SHOWN_VERDICTS) if h is not None]
+                                if str(m.get("verdict") or "") in SHOWN_VERDICTS)
+                    if h is not None and h in positive_gold]
             matched |= {str(h.get("bug")) for h in hits}
             if str(row.get("verdict") or "") == "confirmed":
                 confirmed += 1
                 if hits or grades.get(str(row.get("key") or ""), "") in REAL_GRADES:
                     confirmed_real += 1
-        chain = graded_chain(rdir, attempt)
-        spend = run_spend(rdir, manifest, chain)
-        friction, friction_untagged = friction_count(rdir, chain)
-        rows.append({
-            "run": run_id, "project": name, "mode": run.get("mode"),
-            "head": run.get("head"), "base": run.get("base"),
-            "config": config_label(manifest) if manifest is not None else None,
-            "verify": attempt, "review": chain.get("review"),
-            "gold_entries": len(gold), "gold_real": len(real),
-            "gold_matched": sorted(matched),
-            "recall": round(len(matched & real_slugs) / len(real), 4) if real and vrows else None,
-            "confirmed_rows": confirmed,
-            "precision": round(confirmed_real / confirmed, 4) if confirmed else None,
-            "fundi_dollars": spend["fundi_dollars"], "claude_tokens": spend["claude_tokens"],
-            "children": spend["children"], "children_no_cost": spend["children_no_cost"],
-            "children_unknown_kind": spend["children_unknown_kind"],
-            "friction": friction, "friction_untagged": friction_untagged,
-        })
+        rows.append({**shared, "format": "legacy",
+                     "config": config_label(manifest) if manifest is not None else None,
+                     "gold_entries": len(gold), "gold_real": len(real), "gold_matched": sorted(matched),
+                     "recall": round(len(matched & real_slugs) / len(real), 4) if real and vrows else None,
+                     "confirmed_rows": confirmed,
+                     "precision": round(confirmed_real / confirmed, 4) if confirmed else None})
     rows.sort(key=lambda r: r["run"])
     return rows
 
