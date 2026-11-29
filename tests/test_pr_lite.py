@@ -20,6 +20,9 @@ from tests.conftest import FakeRafiki
 from tests.test_claim_stage import group, read, vote
 from tests.test_pr_gather import (
     DAEMON,
+    PR_JSON,
+    READ_ONLY_GRANT,
+    SEATS as FULL_SEATS,
     fake_gh,
     make_home,
     two_commit_repo,
@@ -408,8 +411,9 @@ def claim_lite(lite, monkeypatch):
     del rk.presets[LITE["consolidate"]]
     rk.presets.update({LITE["gather"]: {"model": "gptapi/gather"},
                        LITE["panel"][1]: {"model": "gptapi/panel", "context_window": 200_000},
-                       MERGER: {"model": "gptapi/merge", "context_window": 10_000},
-                       CLAUDE: {"model": "anthropic/claude-check"}, GPT: {"model": "gptapi/check"}})
+                       MERGER: {**READ_ONLY_GRANT, "model": "gptapi/merge", "context_window": 10_000},
+                       CLAUDE: {**READ_ONLY_GRANT, "model": "anthropic/claude-check"},
+                       GPT: {**READ_ONLY_GRANT, "model": "gptapi/check"}})
 
     def info(cid):
         meta = LiteFake.child_info(rk, cid)
@@ -515,15 +519,19 @@ def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite,
     assert [p.name for p in (rdir / "verify").iterdir()] == ["01"]
     assert out["candidates"] == 4 and out["introduced"] == 2 and out["claim_findings"] == 1, (
         (rdir / "verify/01/verdicts.jsonl").read_text())
-    # The second lite call performs route preflight, but cannot claim or spawn.
-    assert len(set(cfg_reads[:6])) == 6 and cfg_reads[6:] == cfg_reads[:6]
+    # Preflight reads all six seats, then rechecks the reserved seats before gather.
+    assert len(set(cfg_reads[:6])) == 6
+    assert cfg_reads[6:9] == sorted(pr_gather.RESERVED_CLAIM_SEATS)
     assert LITE["consolidate"] not in cfg_reads
     manifest = read(rdir / "packet/manifest.json")
     assert manifest["pack_budget_tokens"] == int(200_000 * pr_lite.PACK_FRACTION)
     assert manifest["verify"]["escalate_to"] == 2
     assert {cell["delivery"] for cell in manifest["cells"].values()} == {"fork", "independent"}
-    assert manifest["seats"][MERGER] == {"kind": "fundi", "model": "gptapi/merge", "version": 1,
-                                         "context_window": 10_000}
+    merge = manifest["seats"][MERGER]
+    assert {k: v for k, v in merge.items() if k != "grant_digest"} == {
+        "kind": "fundi", "model": "gptapi/merge", "version": 1, "context_window": 10_000,
+    }
+    assert len(merge["grant_digest"]) == 64
     assert not friction_of(rdir, "context-window")
     vdir = rdir / "verify/01"
     assert not (vdir / "consolidate").exists() and not (rdir / "packet/files.txt").exists()
@@ -728,3 +736,111 @@ def test_head_only_claim_lite_without_consolidator_or_base(claim_lite, monkeypat
     assert run_stage(lite, focus=["general"])["not-real"] == 1
     [note] = friction_of(lite.rdir, "context-window")
     assert (note["stage"], note["attempt"], note["seat"]) == ("lite", "01", LITE["panel"][1])
+
+
+@pytest.mark.parametrize("key,value", [
+    ("kind", "claude"), ("tools", None), ("tools", ["read", "bash"]),
+    ("mcp_servers", None), ("mcp_servers", ["codescan", "linear"]),
+    ("skills", None), ("skills", ["review"]), ("context_files", None), ("context_files", True),
+    ("max_depth", None), ("max_depth", 1), ("max_children", None), ("max_children", 1),
+])
+def test_unsafe_reserved_verifier_blocks_lite_before_any_spend(claim_lite, key, value):
+    lite, _, _ = claim_lite
+    lite.rk.presets[CLAUDE][key] = value
+    with pytest.raises(Fail, match=f"{CLAUDE}: " + (".*fundi" if key == "kind" else key)):
+        run_stage(lite)
+    assert not lite.rk.events
+    assert pr_state.load_state(lite.rdir)["status"] == "gathering"
+    assert not (lite.rdir / "packet").exists()
+
+
+@pytest.mark.parametrize("first", ["gather", "lite"])
+def test_competing_stage_cannot_start_after_owners_first_child(lite, monkeypatch, first):
+    args = SimpleNamespace(run=lite.run["run_id"])
+    (lite.rdir / "project" / "pr.json").write_text(json.dumps({**PR_JSON, "lite": LITE}))
+    lite.rk.presets.update(FULL_SEATS)
+    spawn = lite.rk.spawn_seat
+    raced = []
+
+    def spawn_then_compete(name, **kwargs):
+        child = spawn(name, **kwargs)
+        if not raced:
+            before = list(lite.rk.events)
+            assert before[0][2] == child[0]
+            with pytest.raises(Fail, match=r"lite\.lock.*held"):
+                if first == "gather":
+                    run_stage(lite)
+                else:
+                    pr_gather.stage_gather(lite.rk, lite.home, args)
+            assert lite.rk.events == before
+            assert json.loads((lite.rdir / pr_lite.CLAIM).read_text())["stage"] == first
+            raced.append(True)
+        return child
+
+    monkeypatch.setattr(lite.rk, "spawn_seat", spawn_then_compete)
+    if first == "gather":
+        pr_gather.stage_gather(lite.rk, lite.home, args)
+    else:
+        run_stage(lite)
+    assert raced == [True]
+    assert not (lite.rdir / pr_lite.CLAIM).exists()
+    assert "in_progress" not in pr_state.load_state(lite.rdir)
+
+
+@pytest.mark.parametrize("claim", [pr_gather.claim_gather, pr_lite.claim_lite])
+def test_startup_state_write_failure_releases_only_its_claim(lite, monkeypatch, claim):
+    def fail_save(*args):
+        raise Fail("state write failed")
+
+    monkeypatch.setattr(pr_state, "save_state", fail_save)
+    with pytest.raises(Fail, match="state write failed"):
+        claim(lite.rdir, lite.run)
+    assert not (lite.rdir / pr_lite.CLAIM).exists()
+    assert pr_state.load_state(lite.rdir)["status"] == "gathering"
+    assert not lite.rk.events
+
+
+def test_simultaneous_gather_and_lite_claims_have_one_owner(lite):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start = Barrier(2, timeout=5)
+
+    def try_claim(claim):
+        start.wait()
+        try:
+            return claim(lite.rdir, lite.run)
+        except Fail as e:
+            assert "lite.lock" in str(e) and "held" in str(e)
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owners = list(pool.map(try_claim, (pr_gather.claim_gather, pr_lite.claim_lite)))
+    owner, = (o for o in owners if o is not None)
+    assert owner.owns_path()
+    if owner.marker["stage"] == "gather":
+        pr_gather.release_gather(lite.rdir, owner)
+    else:
+        pr_gather.release_run_claim(lite.rdir, owner)
+    assert not owner.path.exists()
+
+
+def test_lite_detects_safe_version_drift_at_paid_boundary(claim_lite, monkeypatch):
+    lite, _, _ = claim_lite
+    old_get = lite.rk.get_preset
+    reads = 0
+
+    def get(name):
+        nonlocal reads
+        row = old_get(name)
+        if name == GPT:
+            reads += 1
+            row = {**row, "version": reads}
+        return row
+
+    monkeypatch.setattr(lite.rk, "get_preset", get)
+    with pytest.raises(Fail, match=f"preset {GPT} changed since preflight"):
+        run_stage(lite)
+    assert not lite.rk.events
+    assert not (lite.rdir / pr_lite.CLAIM).exists()
+    assert pr_state.load_state(lite.rdir)["status"] == "lite-failed"

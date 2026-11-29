@@ -26,7 +26,6 @@ request that ends at the pack leaves an entry every cell of the seat can use.
 """
 
 import json
-import os
 import threading
 import time
 
@@ -38,7 +37,7 @@ from .runs import next_attempt, run_cwd, with_tools
 from .stages import AT_CAP, child_metrics, settled
 
 STAGE = "lite"
-CLAIM = "lite.lock"
+CLAIM = pr_gather.CLAIM
 GENERAL = "general"
 DEFAULT_TIMEOUT = 1800
 DEFAULT_PARALLEL = 6
@@ -341,24 +340,12 @@ def verdict_rows(clusters, votes, seat):
 
 
 def acquire_lite(rdir, run, *, stage=STAGE):
-    """Serialize lite ownership and abort's status write on the same claim."""
-    path = rdir / CLAIM
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-    except FileExistsError:
-        raise Fail(f"run {run['run_id']}: {path} is held by lite or pr abort; if that process is gone, "
-                   f"remove {path}") from None
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(json.dumps({"stage": stage, "pid": os.getpid(), "at": now_iso()}, sort_keys=True) + "\n")
-    except BaseException:
-        release_lite(rdir)
-        raise
+    return pr_gather.acquire_run_claim(rdir, run, stage)
 
 
 def claim_lite(rdir, run):
     """Lite builds its own packet, so claim only a fresh run."""
-    acquire_lite(rdir, run)
+    claim = acquire_lite(rdir, run)
     try:
         state = pr_state.load_state(rdir)
         if state.get("status") != "gathering":
@@ -367,17 +354,9 @@ def claim_lite(rdir, run):
         state["status"] = "lite-running"
         pr_state.save_state(rdir, state)
     except BaseException:
-        release_lite(rdir)
+        pr_gather.release_run_claim(rdir, claim)
         raise
-
-
-def release_lite(rdir):
-    try:
-        os.unlink(rdir / CLAIM)
-    except FileNotFoundError:
-        pass
-    except OSError as e:
-        print(f"lite: could not release {rdir / CLAIM}: {e}")
+    return claim
 
 
 class StopWatch:
@@ -426,7 +405,7 @@ def stage_lite(rk, home, args):
     parallel = max(1, int(getattr(args, "parallel", DEFAULT_PARALLEL) or DEFAULT_PARALLEL))
     timeout = int(getattr(args, "timeout", DEFAULT_TIMEOUT) or DEFAULT_TIMEOUT)
 
-    claim_lite(rdir, run)
+    claim = claim_lite(rdir, run)
     spawned = {}
     try:
         result = _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned)
@@ -447,7 +426,7 @@ def stage_lite(rk, home, args):
             print(f"lite: could not record the failure: {e2}")
         raise
     finally:
-        release_lite(rdir)
+        pr_gather.release_run_claim(rdir, claim)
     return result
 
 
@@ -475,7 +454,8 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
                 "head": run["head"], "pack_budget_tokens": budget, "pack_tokens": None,
                 "lenses": [{"name": l.name, "sha256": l.sha256, "always": l.triggers == "always"} for l in selected],
                 "seats": {n: {"kind": s["kind"], "model": s["model"], "context_window": s["window"],
-                              "version": s["version"]} for n, s in specs.items()},
+                              "version": s["version"],
+                              **({"grant_digest": s["grant_digest"]} if "grant_digest" in s else {})} for n, s in specs.items()},
                 "cells": {k: {"seat": c["seat"], "delivery": c["delivery"], "focus": c["focus"]}
                           for k, c in cells.items()}}
     if cfg["verify"] is not None:
@@ -511,6 +491,9 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
 
     # Phase 1: the gatherer and every independent cell start together.
     gather_seat = cfg["gather"]
+    if cfg["verify"] is not None:
+        for reserved in sorted(pr_gather.RESERVED_CLAIM_SEATS.intersection(specs)):
+            pr_gather.check_reserved_seat(rk, reserved, specs[reserved])
     gcid = None
     try:
         gcid, _, _ = spawn_independent("gather", gather_seat, gather_instruction(rdir, run, intent, budget),

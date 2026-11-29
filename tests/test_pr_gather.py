@@ -926,9 +926,9 @@ def test_the_claim_is_visible_while_a_gather_runs_and_gone_after(run_dir, fake_r
     still["status"] = "gathering"
     pr_state.save_state(run_dir.rdir, still)
     again = pr_gather.claim_gather(run_dir.rdir, run_dir.run)
-    assert again.exists()
+    assert again.path.exists()
     pr_gather.release_gather(run_dir.rdir, again)
-    assert not again.exists()
+    assert not again.path.exists()
 
 
 def test_the_claim_is_released_when_the_stage_fails(run_dir, fake_rafiki):
@@ -1080,7 +1080,7 @@ def test_the_status_is_checked_under_the_claim(run_dir, monkeypatch):
     claim = pr_gather.claim_gather(run_dir.rdir, run_dir.run)
     assert seen["lock_held_at_read"] is True
     pr_gather.release_gather(run_dir.rdir, claim)
-    assert not claim.exists()
+    assert not claim.path.exists()
 
 
 def test_a_refused_claim_is_given_back(run_dir):
@@ -1154,6 +1154,10 @@ def test_the_gather_seat_is_told_the_project_s_tools(run_dir):
     assert gathers and all("Use mcp__codescan__code_search on tree code.demo." in t for t in gathers)
 
 
+READ_ONLY_GRANT = {"tools": ["read", "glob", "grep", "ls"], "mcp_servers": ["codescan"],
+                   "skills": [], "context_files": False, "max_children": 0, "max_depth": 0}
+
+
 def opt_in_full(run_dir, *, verify=None, full=None):
     config = run_dir.rdir / "project" / "pr.json"
     doc = json.loads(config.read_text())
@@ -1165,7 +1169,7 @@ def opt_in_full(run_dir, *, verify=None, full=None):
         model = "anthropic/claude-opus-5-5" if spec["kind"] == "claude" else "gptapi/gpt-sol-latest"
         run_dir.rk.presets[seat] = {**spec, "model": model}
     run_dir.rk.presets[pr_gather.MERGE_SEAT] = {
-        "kind": "fundi", "model": "gptapi/gpt-terra-latest", "max_cost": 5, "context_window": 128000,
+        **READ_ONLY_GRANT, "kind": "fundi", "model": "gptapi/gpt-terra-latest", "max_cost": 5, "context_window": 128000,
     }
 
 
@@ -1174,9 +1178,14 @@ def test_full_manifest_and_policy_aware_estimate(run_dir):
     manifest = build(run_dir)
     assert manifest["verify"] == {"per_claim": 1, "escalate": ["S1"], "escalate_to": 3,
                                   "compare_base": True, "cross_family": True}
-    assert manifest["seats"][pr_gather.MERGE_SEAT] == {
-        **run_dir.rk.presets[pr_gather.MERGE_SEAT], "version": 1,
+    merge = manifest["seats"][pr_gather.MERGE_SEAT]
+    assert {k: v for k, v in merge.items() if k != "grant_digest"} == {
+        "kind": "fundi", "model": "gptapi/gpt-terra-latest", "max_cost": 5, "context_window": 128000,
+        "version": 1,
     }
+    assert len(merge["grant_digest"]) == 64
+    assert manifest["seats"]["review-pr:verify-1"]["kind"] == "claude"
+    assert "grant_digest" not in manifest["seats"]["review-pr:verify-1"]
     assert json.loads((run_dir.rdir / "packet" / "manifest.json").read_text()) == manifest
     est = pr_gather.estimate(run_dir.rk, run_dir.rdir, manifest)
     ver = est["verify"]
@@ -1314,3 +1323,61 @@ def test_opted_in_estimate_reconciles_targets_with_pool_shortfalls(run_dir):
     assert ver["baseline_unfilled_at_pool_size"] == ver["assumed_claims"]
     assert ver["additional_votes_by_seat"] == {}
     assert ver["additional_unfilled_at_pool_size"] == ver["additional_votes_if_all_qualify"] == ver["assumed_claims"]
+
+
+def test_full_gather_rejects_unsafe_reserved_live_merge_before_spending(run_dir):
+    opt_in_full(run_dir)
+    run_dir.rk.presets[pr_gather.MERGE_SEAT]["tools"] = ["read", "bash"]
+    with pytest.raises(Fail, match="review-merge:merge: tools"):
+        pr_gather.stage_gather(run_dir.rk, run_dir.home, SimpleNamespace(run=run_dir.run["run_id"]))
+    assert run_dir.rk.seat_spawns == []
+    assert not (run_dir.rdir / "packet").exists()
+    assert not (run_dir.rdir / pr_gather.CLAIM).exists()
+    assert "in_progress" not in pr_state.load_state(run_dir.rdir)
+
+
+@pytest.mark.parametrize("change", ["tools", "version", "prompt", "stale snapshot"])
+def test_reserved_seat_dispatch_recheck_refuses_drift(run_dir, monkeypatch, change):
+    opt_in_full(run_dir)
+    rk, name = run_dir.rk, pr_gather.MERGE_SEAT
+    get = rk.get_preset
+    snapshot = pr_gather.seat_presets(rk, {}, selected=[name], claim_verify=True)[name]
+    pr_gather.check_reserved_seat(rk, name, snapshot)
+    if change == "tools":
+        rk.presets[name]["tools"] = ["read", "write"]
+    elif change == "version":
+        monkeypatch.setattr(rk, "get_preset", lambda name: {**get(name), "version": 2})
+    elif change == "prompt":
+        rk.presets[name]["append_system_prompt"] = "edited"
+    else:
+        del snapshot["grant_digest"]
+    with pytest.raises(Fail, match="preset review-merge:merge"):
+        pr_gather.check_reserved_seat(rk, name, snapshot)
+    assert not rk.seat_spawns
+
+
+def test_reserved_grants_read_actual_sdk_string_lists(run_dir, monkeypatch):
+    from rafiki._gen.control_pb import PresetRow, StringList
+
+    spec = {**READ_ONLY_GRANT, "tools": [], "mcp_servers": []}
+    for key in ("tools", "mcp_servers", "skills"):
+        spec[key] = StringList(items=spec[key])
+    row = PresetRow(version=17, kind="fundi", model="anthropic/claude-test", **spec)
+    monkeypatch.setattr(run_dir.rk, "get_preset", lambda name: row)
+    name = pr_gather.MERGE_SEAT
+    snapshot = pr_gather.seat_presets(run_dir.rk, {}, claim_verify=True, selected=[name])[name]
+    pr_gather.check_reserved_seat(run_dir.rk, name, snapshot)
+    assert snapshot["version"] == 17
+
+
+def test_release_never_unlinks_a_replacement_owner(run_dir):
+    claim = pr_gather.claim_gather(run_dir.rdir, run_dir.run)
+    # Emulate out-of-band removal while an owner still has its fd.
+    claim.path.unlink()
+    replacement = pr_gather.acquire_run_claim(run_dir.rdir, run_dir.run, "lite")
+    before = replacement.path.read_bytes()
+    pr_gather.release_gather(run_dir.rdir, claim)
+    assert replacement.path.read_bytes() == before
+    assert replacement.owns_path()
+    pr_gather.release_run_claim(run_dir.rdir, replacement)
+    assert not replacement.path.exists()
