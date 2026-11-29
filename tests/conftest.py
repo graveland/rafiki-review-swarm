@@ -47,7 +47,7 @@ class FakeRafiki:
                             "prompt_text": prompt_text, "child_id": cid, "session_id": sid})
         return cid, sid
 
-    def spawn_seat(self, name, *, preset, cwd, packet_files, instruction, labels, model=None):
+    def spawn_seat(self, name, *, preset, cwd, packet_files, instruction, labels, model=None, on_spawn=None):
         """The PR stages' seat spawn: same bookkeeping, plus the delivery mode
         the seat's kind forces (a claude-kind seat cannot be pre-filled, so it
         reads the packet from the run directory instead)."""
@@ -59,7 +59,10 @@ class FakeRafiki:
                                  "packet_files": list(packet_files or []), "instruction": instruction,
                                  "labels": dict(labels or {}), "model": model,
                                  "child_id": cid, "session_id": sid})
-        return cid, sid, ("read-list" if spec.get("kind") == "claude" else "prefill")
+        delivery = "read-list" if spec.get("kind") == "claude" else "prefill"
+        if on_spawn is not None:
+            on_spawn(cid, delivery)
+        return cid, sid, delivery
 
     def spawn_fork(self, name, *, preset, source, cwd, prompt, labels):
         """A fork of `source`: recorded with the source it borrows, so a test
@@ -105,6 +108,9 @@ class FakeRafiki:
 
     def stop(self, child_id):
         self.stops.append(child_id)
+
+    def stop_strict(self, child_id):
+        self.stop(child_id)
 
     def result(self, obj):
         self.results.append(obj)

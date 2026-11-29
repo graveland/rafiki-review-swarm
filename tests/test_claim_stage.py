@@ -5,9 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from rafiki import ConnectError
 
 from review_swarm import pr_claims, pr_gather, pr_state, pr_verify
 from review_swarm.common import AtCap, Fail
+from review_swarm.rafiki_io import Rafiki
 from review_swarm.stages import RATE_LIMIT_RESUME_LABEL
 from tests.test_pr_verify import CLAIM, PANEL, VERIFIERS, cand, friction_log, jsonl, make_run, run_stage
 
@@ -130,8 +132,8 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
     assert any(f["kind"] == "merge-location" for f in friction_log(rdir))
     assert not any(f["kind"] == "merge-fallback" for f in friction_log(rdir))
     assert rows[0]["raised_by"] == [PANEL[0]]
-    assert [v["family"] for v in rows[0]["votes"]] == ["openai", "anthropic"]
-    assert [v["same_family"] for v in rows[0]["votes"]] == [False, True]
+    assert [v["family"] for v in rows[0]["votes"]] == ["openai", "openai"]
+    assert [v["same_family"] for v in rows[0]["votes"]] == [False, False]
     assert "fallback" not in jsonl(vdir / "verdicts.jsonl")[0]
     assert read(rdir / "state.json")["verify"] == read(vdir / "state.json")["summary"]
     run = read(rdir / "run.json")
@@ -364,7 +366,10 @@ def test_abort_stops_live_children_preserves_failure_and_lock(tmp_path, fake_raf
         run_stage(fake, home, check_stop=check)
     assert {s["child_id"] for s in fake.seat_spawns} == set(fake.stops)
     assert not (rdir / "verify/01/verdicts.jsonl").exists()
-    assert read(rdir / "verify/01/state.json")["status"] == "failed"
+    attempt = read(rdir / "verify/01/state.json")
+    assert attempt["status"] == "failed"
+    assert attempt["children"]["c_2"]["ownership_uncertain"] is True
+    assert attempt["children"]["c_2"]["collected"] is False
     assert read(rdir / "state.json")["status"] == "verifying"
     assert "verify_in_progress" not in read(rdir / "state.json")
     assert not (rdir / pr_verify.CLAIM).exists()
@@ -561,7 +566,7 @@ def test_first_slot_retry_respects_answered_peer_and_exact_raiser(tmp_path, fake
     jobs = st["jobs"]
     assert jobs["vote-c01-slot-01-try-01"]["opposite_of"] is None
     assert jobs["vote-c01-slot-01-try-01"]["seat"] == pool[1]
-    assert jobs["vote-c01-slot-01-try-02"]["opposite_of"] == "openai"
+    assert jobs["vote-c01-slot-01-try-02"]["opposite_of"] is None
     assert jobs["vote-c01-slot-01-try-02"]["seat"] == pool[4]
     assert pool[0] not in {j["seat"] for j in jobs.values()}
     [row], _ = pr_claims.load_claim_rows(rdir / "verify/01")
@@ -647,7 +652,7 @@ def test_first_slot_retry_considers_unsettled_peer(peer, alternate_family):
         jobs[key] = dict(job, seat=seat, status="queued")
         return key
 
-    driver = SimpleNamespace(state={"config": {"cross_family": True}}, jobs=jobs, add=add,
+    driver = SimpleNamespace(state={"config": {"cross_family": True, "per_claim": 2}}, jobs=jobs, add=add,
                              friction=lambda *args: friction.append(args))
     pool = [("first", "anthropic"), ("second", "openai"), ("alt-gpt", "openai")]
     if alternate_family == "anthropic":
@@ -658,7 +663,7 @@ def test_first_slot_retry_considers_unsettled_peer(peer, alternate_family):
     jobs[second].update(status=peer)
     [retry] = ballot.retries()
     assert jobs[first]["opposite_of"] is None
-    assert jobs[retry]["opposite_of"] == "openai"
+    assert jobs[retry]["opposite_of"] is None
     assert jobs[retry]["seat"] == ("alt-claude" if alternate_family == "anthropic" else "alt-gpt")
     jobs[retry].update(status="answered", child_id="retry", family=alternate_family, vote=vote())
     jobs[second].update(status="answered", child_id="second", family="openai", vote=vote())
@@ -750,3 +755,140 @@ def test_lite_rejects_unsafe_or_damaged_provenance_packet(tmp_path, fake_rafiki,
     with pytest.raises(Fail, match="packet manifest"):
         shared(fake_rafiki, rdir, run, project)
     assert not fake_rafiki.seat_spawns and not (rdir / "verify/01").exists()
+
+
+@pytest.mark.parametrize("quota", [False, True])
+def test_full_second_baseline_keeps_outside_raiser_priority(tmp_path, fake_rafiki, monkeypatch, quota):
+    fake = fake_rafiki
+    home, rdir, run, project = setup_case(tmp_path, fake, [cand("a", "issue", raised_by=PANEL[0])])
+    extra_panel, extra_seat = "test:panel-4", "test:verify-4"
+    project["panel"] = [*PANEL, extra_panel]
+    project["verifiers"] = {**VERIFIERS, extra_panel: extra_seat}
+    outside_a, inside, outside_b = VERIFIERS.values()
+    fake.presets.update({outside_b: ANTHROPIC, extra_seat: ANTHROPIC})
+    disk(rdir / "project/pr.json", project)
+    freeze_full_snapshot(fake, rdir, run, project)
+
+    def reply(key, kw):
+        if key == "merge":
+            return {"claims": [group(1, "R000001")]}
+        if quota and kw["preset"] == outside_b:
+            raise Fail("quota exhausted")
+        return vote()
+
+    respond(fake, monkeypatch, reply)
+    run_stage(fake, home)
+    rows, _ = pr_claims.load_claim_rows(rdir / "verify/01")
+    assert [v["seat"] for v in rows[0]["votes"]] == [outside_a, extra_seat if quota else outside_b]
+    assert not rows[0]["same_family"] and not rows[0]["family_fallback"]
+    jobs = read(rdir / "verify/01/state.json")["jobs"]
+    assert all(j["seat"] != inside for j in jobs.values())
+    assert jobs["vote-c01-slot-02-try-01"]["status"] == ("unavailable" if quota else "answered")
+
+
+def test_added_slot_and_quota_retry_oppose_first_actual_vote_with_crossing_disabled(
+        tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    home, rdir, run, project = setup_case(tmp_path, fake, [cand("a", "issue", raised_by=PANEL[0])],
+                                         policy={"per_claim": 2, "cross_family": False,
+                                                 "escalate": ["S1"], "escalate_to": 3})
+    pool = [f"test:verify-{i}" for i in range(5)]
+    project["panel"] = [*PANEL, "test:panel-3", "test:panel-4"]
+    project["verifiers"] = dict(zip(project["panel"], pool, strict=True))
+    disk(rdir / "project/pr.json", project)
+    fake.presets.update(dict(zip(pool, [{**ANTHROPIC, "kind": "fundi"}, OPENAI, OPENAI, ANTHROPIC, ANTHROPIC])))
+    freeze_full_snapshot(fake, rdir, run, project)
+
+    def reply(key, kw):
+        if key == "merge":
+            return {"claims": [group(1, "R000001")]}
+        if kw["preset"] == pool[3]:
+            raise Fail("quota exhausted")
+        return vote(severity="S1")
+
+    respond(fake, monkeypatch, reply)
+    info = fake.child_info
+    monkeypatch.setattr(fake, "child_info", lambda cid: dict(info(cid), model=OPENAI["model"])
+                        if "slot-01" in fake._children[cid]["name"] else info(cid))
+    run_stage(fake, home)
+    jobs = read(rdir / "verify/01/state.json")["jobs"]
+    assert jobs["vote-c01-slot-01-try-01"]["planned_family"] == "anthropic"
+    assert jobs["vote-c01-slot-02-try-01"]["opposite_of"] is None
+    for n, seat in enumerate(pool[3:], 1):
+        added = jobs[f"vote-c01-slot-03-try-{n:02d}"]
+        assert (added["seat"], added["opposite_of"]) == (seat, "openai")
+    rows, _ = pr_claims.load_claim_rows(rdir / "verify/01")
+    assert [v["seat"] for v in rows[0]["votes"]] == [pool[0], pool[1], pool[4]]
+
+
+@pytest.mark.parametrize("lookup_fails", [True, False], ids=["lookup-failure", "collect-timeout"])
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient-stop", "unconfirmed-stop"])
+def test_claim_driver_owns_spawn_and_requires_confirmed_stop(
+        tmp_path, fake_rafiki, lookup_fails, persistent):
+    _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [cand("a", "issue")])
+    state_path = rdir / "verify/01/state.json"
+    lookup_error = ConnectError("unavailable", "quota lookup unavailable", reason="at_capacity")
+    stop_error = ConnectError("failed_precondition", "kill not confirmed")
+
+    class SDK:
+        get_preset = staticmethod(fake_rafiki.get_preset)
+
+        def __init__(self):
+            self.live = set()
+            self.spawned = []
+            self.vote_lookups = 0
+            self.vote_stops = 0
+
+        def spawn(self, **kw):
+            key = kw["labels"]["review/job"]
+            self.spawned.append(key)
+            self.live.add(key)
+            return key
+
+        def get(self, cid):
+            if cid != "merge":
+                self.vote_lookups += 1
+                if self.vote_lookups == 1:
+                    st = read(state_path)
+                    assert st["jobs"][cid]["child_id"] == cid
+                    assert st["children"][cid]["conversation_id"] is None
+                    assert not st["children"][cid]["collected"]
+                    if lookup_fails:
+                        raise lookup_error
+            return SimpleNamespace(child_id=cid, session_id=f"session-{cid}", model=OPENAI["model"],
+                                   status="idle" if cid == "merge" else "running", labels={}, cost_usd=0)
+
+        def export(self, cid):
+            merge = "```json\n" + json.dumps({"claims": [group(1, "R000001")]}) + "\n```"
+            turns = [SimpleNamespace(role="assistant", content=json.dumps([{"type": "text", "text": merge}]),
+                                     input_tokens=0, output_tokens=0, cache_read_tokens=0, served_provider="test")]
+            return SimpleNamespace(conversation_id=f"conv-{cid}", turns=turns if cid == "merge" else [])
+
+        def stop(self, cid):
+            if cid != "merge":
+                self.vote_stops += 1
+                if persistent or self.vote_stops == 1:
+                    raise stop_error
+            self.live.remove(cid)
+
+    sdk = SDK()
+    rk = Rafiki(sdk)
+    with pytest.raises(Fail, match="look up spawned child" if lookup_fails else "stop vote-") as error:
+        shared(rk, rdir, run, project, timeout=0)
+    assert error.value.__cause__ is (lookup_error if lookup_fails else stop_error)
+    assert sdk.spawned == ["merge", "vote-c01-slot-01-try-01"]
+    cid = sdk.spawned[-1]
+    st = read(state_path)
+    assert st["status"] == "failed" and str(error.value) in st["error"]
+    assert st["children"]["merge"]["collected"]
+    child = st["children"][cid]
+    assert not child["collected"] and child["ownership_uncertain"] is persistent
+    assert child.get("stopped", False) is not persistent
+    assert child["stop_error"] == f"stop {cid}: {stop_error}"
+    assert not (state_path.parent / "verdicts.jsonl").exists()
+    assert sdk.live == ({cid} if persistent else set())
+    if persistent:
+        # Simulate operator recovery once Kill works again, using the saved ID.
+        persistent = False
+        rk.stop_strict(st["jobs"][cid]["child_id"])
+    assert not sdk.live

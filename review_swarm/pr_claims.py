@@ -191,19 +191,27 @@ def model_family(kind, model):
     return "unknown"
 
 
-def choose_verifier(seats, raisers, used, *, cross_family, opposite_of=None):
-    """Pick from unused non-raisers, with stable configured-order tie breaks."""
+def choose_verifier(seats, raisers, used, *, cross_family, opposite_of=None, peer_families=None,
+                    prefer_family=None):
+    """For baseline votes, prioritize source separation over peer diversity.
+
+    Only added escalation slots supply opposite_of, which outranks both and
+    applies even when cross_family is off. Failed dispatches reserve their
+    seats but need not count as peers.
+    """
     raising_families = _KNOWN_FAMILIES.intersection(raisers.values())
-    used_families = {family for seat, family in seats if seat in used and family in _KNOWN_FAMILIES}
+    if peer_families is None:
+        peer_families = {family for seat, family in seats if seat in used}
+    peer_families = _KNOWN_FAMILIES.intersection(peer_families)
 
     def rank(candidate):
         _, family = candidate
         known = family in _KNOWN_FAMILIES
         opposite = (opposite_of in _KNOWN_FAMILIES and known and family != opposite_of)
         outside = cross_family and known and family not in raising_families
-        diverse = cross_family and bool(used_families) and known and family not in used_families
+        diverse = cross_family and bool(peer_families) and known and family not in peer_families
         claude = cross_family and raising_families == _KNOWN_FAMILIES and family == "anthropic"
-        return not opposite, not outside, not diverse, not claude
+        return not opposite, not outside, not diverse, not claude, family != prefer_family
 
     return min((s for s in seats if s[0] not in raisers and s[0] not in used), key=rank, default=None)
 

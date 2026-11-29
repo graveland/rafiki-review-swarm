@@ -365,3 +365,15 @@ def test_disk_reader_rejects_replaced_json(tmp_path, name, replacement, line):
     (tmp_path / name).write_text(replacement)
     with pytest.raises(ValueError, match=re.escape(name + line)):
         pc.load_claim_rows(tmp_path)
+
+
+def test_verifier_retry_uses_peer_provenance_not_failed_seat_families():
+    # The failed GPT job reserves its seat. The viable peer is Claude, so
+    # another GPT seat gives diversity even if the original plan was Claude.
+    assert pc.choose_verifier([GPT, CLAUDE, CLAUDE2, GPT2], {}, {GPT[0], CLAUDE[0]},
+                              cross_family=True, peer_families={"anthropic"},
+                              prefer_family="anthropic") == GPT2
+    # If GPT raised the claim, outside-family outranks that diversity.
+    assert pc.choose_verifier([GPT, CLAUDE, CLAUDE2, GPT2], {"r": "openai"}, {GPT[0], CLAUDE[0]},
+                              cross_family=True, peer_families={"anthropic"},
+                              prefer_family="openai") == CLAUDE2

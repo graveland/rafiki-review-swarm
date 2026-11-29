@@ -5,11 +5,14 @@ reading inherited history or tool output, and must not hide a malformed latest
 attempt."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
+from rafiki import ConnectError
 
-from review_swarm.common import last_json_block
-from review_swarm.rafiki_io import answer_with_json, final_answer
+from review_swarm.common import Fail, last_json_block
+from review_swarm.rafiki_io import Rafiki, answer_with_json, final_answer
+from review_swarm.stages import RATE_LIMIT_RESUME_LABEL
 
 GOOD = 'Findings below.\n```json\n{"findings": []}\n```'
 BAD = 'Findings below.\n```json\n{"findings": [\n```'
@@ -89,3 +92,35 @@ def test_an_unsettled_conversation_stays_none():
     assert answer_with_json(None) is None
     assert answer_with_json(conv()) is None
     assert final_answer(conv(prompt(), asst(GOOD, tool=True))) is None
+
+
+@pytest.mark.parametrize("code,status,parked,confirmed", [
+    ("not_found", None, False, True),
+    ("failed_precondition", "exited", False, True),
+    ("failed_precondition", "exited", True, False),
+    ("failed_precondition", "running", False, False),
+    ("failed_precondition", None, False, False),
+    ("unavailable", None, False, False),
+])
+def test_strict_stop_requires_terminal_evidence(code, status, parked, confirmed):
+    kill_error = ConnectError(code, "stop refused")
+    lookups = []
+
+    def stop(cid):
+        raise kill_error
+
+    def get(cid):
+        lookups.append(cid)
+        if status is None:
+            raise ConnectError("unavailable", "status unavailable")
+        return SimpleNamespace(child_id=cid, session_id=None, status=status, model=None, cost_usd=0,
+                               labels={RATE_LIMIT_RESUME_LABEL: "later"} if parked else {})
+
+    rk = Rafiki(SimpleNamespace(stop=stop, get=get))
+    if confirmed:
+        rk.stop_strict("child")
+    else:
+        with pytest.raises(Fail, match="stop child") as error:
+            rk.stop_strict("child")
+        assert error.value.__cause__ is kill_error
+    assert lookups == (["child"] if code == "failed_precondition" else [])

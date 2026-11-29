@@ -1224,14 +1224,26 @@ class ClaimJobs:
     def spawn(self, key):
         job = self.jobs[key]
         task, packet = self.inputs[key]
+
+        def own(cid, delivery):
+            self.live[cid] = key
+            self.children[cid] = {"job": key, "conversation_id": None, "spawned_at": time.time(),
+                                  "delivery": delivery, "collected": False}
+            job.update(status="running", child_id=cid)
+            self.save()
+
         try:
-            cid, sid, delivery = self.rk.spawn_seat(
+            cid, sid, _ = self.rk.spawn_seat(
                 child_name(self.run["run_id"], self.vdir.name, key), preset=job["seat"], cwd=self.rdir,
                 packet_files=list(packet), instruction=task, labels={"review/run": self.run["run_id"],
-                    "review/stage": "verify-pr", "review/attempt": self.vdir.name, "review/job": key})
+                    "review/stage": "verify-pr", "review/attempt": self.vdir.name, "review/job": key}, on_spawn=own)
         except AtCap:
             return AT_CAP
         except Fail as exc:
+            if job.get("child_id"):
+                # A post-spawn failure is not a dispatch refusal, even if the
+                # lookup's diagnostics look like quota or rate limiting.
+                raise
             reason = str(getattr(exc.__cause__, "reason", "") or "").replace("_", " ")
             status = "unavailable" if _AVAILABILITY.search(f"{exc} {reason}") else "spawn-error"
             self.fail(key, status, str(exc))
@@ -1239,12 +1251,21 @@ class ClaimJobs:
             if status == "spawn-error":
                 raise
             return None
-        self.live[cid] = key
-        self.children[cid] = {"job": key, "conversation_id": sid, "spawned_at": time.time(),
-                              "delivery": delivery, "collected": False}
-        job.update(status="running", child_id=cid)
+        self.children[cid]["conversation_id"] = sid
         self.save()
         return cid
+
+    def stop_owned(self, cid):
+        ch = self.children[cid]
+        try:
+            self.rk.stop_strict(cid)
+        except BaseException as exc:
+            ch.update(ownership_uncertain=True, stop_error=str(exc))
+            with suppress(BaseException):
+                self.save()
+            raise
+        del self.live[cid]
+        ch.update(stopped=True, ownership_uncertain=False)
 
     def collect(self, cid, info, conv):
         key = self.live[cid]
@@ -1282,18 +1303,18 @@ class ClaimJobs:
                     if exit_code is None:
                         exit_code = getattr(child, "exit_code", None)
             diagnostics = diagnostics.strip()
-        self.rk.stop(cid)
-        del self.live[cid]
-        ch["collected"] = True
-        if status == "exited" and not answer.strip() and _AVAILABILITY.search(diagnostics):
-            self.fail(key, "unavailable", diagnostics)
-        elif timed_out:
-            self.fail(key, "timeout", "child exceeded the verification timeout without settling")
-        elif status == "exited" and exit_code and not fence:
+        unavailable = status == "exited" and not answer.strip() and _AVAILABILITY.search(diagnostics)
+        if status == "exited" and exit_code and not fence and not unavailable:
             error = f"{key}: child exited {exit_code} without an answer: {diagnostics}"
             self.fail(key, "child-error", error)
             self.save()
             raise Fail(error)
+        self.stop_owned(cid)
+        ch["collected"] = True
+        if unavailable:
+            self.fail(key, "unavailable", diagnostics)
+        elif timed_out:
+            self.fail(key, "timeout", "child exceeded the verification timeout without settling")
         else:
             try:
                 if not answer:
@@ -1319,12 +1340,18 @@ class ClaimJobs:
 
     def abort(self, cause):
         self.state.update(status="failed", error=f"{type(cause).__name__}: {cause}")
-        for cid, key in self.live.items():
-            try:
-                self.rk.stop(cid)
-            except BaseException as exc:
-                self.children[cid]["stop_error"] = str(exc)
-            self.jobs[key].update(status="aborted", error=str(cause))
+        for cid in list(self.live):
+            # One bounded retry covers a transient cleanup failure. If stop
+            # remains uncertain, leave the child owned and recorded on disk.
+            for _ in range(2):
+                try:
+                    self.stop_owned(cid)
+                except Exception:
+                    continue
+                except BaseException:
+                    break
+                else:
+                    break
         for key, job in self.jobs.items():
             if job["status"] in ("queued", "running"):
                 job.update(status="aborted", error=str(cause))
@@ -1486,36 +1513,39 @@ class ClaimBallot:
         self.cfg = driver.state["config"]
         self.slots, self.used = [], set()
 
-    def choose(self, opposite=None, prefer=None):
+    def peer_families(self, ordinal):
+        # Queued and in-flight baseline peers reserve their planned family.
+        # Use actual provenance once a peer votes, and ignore failed attempts.
+        for peer in self.slots[:self.cfg["per_claim"]]:
+            if peer["slot"] == ordinal:
+                continue
+            job = self.last_job(peer) or {}
+            if job.get("status") in ("queued", "running"):
+                yield job["planned_family"]
+            elif job.get("vote"):
+                yield job.get("family", "unknown")
+
+    def choose(self, ordinal, prefer=None):
         # Use every actual known source family, even when one preset's
         # different children used different routes.
         diversifiers = {**self.raisers, **{f"\0{f}": f for f in self.source_families}}
-        available = [s for s in self.pool if s[0] not in self.used and s[0] not in self.raisers]
-        preferred = [s for s in available if s[1] == prefer and
-                     (opposite in (None, "unknown") or s[1] != opposite)]
-        return pr_claims.choose_verifier(preferred or self.pool, diversifiers, self.used,
-                                         cross_family=self.cfg["cross_family"], opposite_of=opposite)
+        return pr_claims.choose_verifier(
+            self.pool, diversifiers, self.used, cross_family=self.cfg["cross_family"],
+            opposite_of=self.opposite_for(ordinal), peer_families=self.peer_families(ordinal),
+            prefer_family=prefer)
 
     def opposite_for(self, ordinal):
-        if not self.cfg["cross_family"] or ordinal not in (1, 2):
+        if ordinal <= self.cfg["per_claim"]:
             return None
-        peer = 1 if ordinal == 1 else 0
-        if peer >= len(self.slots):
-            return None
-        other = self.slots[peer]
-        job = self.last_job(other) or {}
-        # Slot 1 initially plans without a peer. On retry use the live peer's
-        # plan until its actual family is recorded; a failed peer is not a vote.
-        if ordinal == 1 and job.get("status") not in ("queued", "running", "answered"):
-            return None
-        return job.get("family") or job.get("planned_family") or other["desired_family"]
+        first = self.last_job(self.slots[0]) or {}
+        return first.get("family") if first.get("vote") else None
 
     def add_slots(self, count):
         keys = []
         while len(self.slots) < count:
             ordinal = len(self.slots) + 1
             opposite = self.opposite_for(ordinal)
-            choice = self.choose(opposite)
+            choice = self.choose(ordinal)
             slot = {"slot": ordinal, "jobs": [], "opposite_of": opposite,
                     "desired_family": choice[1] if choice else "unknown"}
             self.slots.append(slot)
@@ -1546,7 +1576,7 @@ class ClaimBallot:
             if not job or job["status"] != "unavailable":
                 continue
             slot["opposite_of"] = self.opposite_for(slot["slot"])
-            choice = self.choose(slot["opposite_of"], prefer=slot["desired_family"])
+            choice = self.choose(slot["slot"], prefer=slot["desired_family"])
             if choice:
                 self.driver.friction("verifier-retry", f"{self.claim} slot {slot['slot']}: "
                                      f"{job['seat']} unavailable; trying {choice[0]}", choice[0])
@@ -1578,7 +1608,7 @@ class ClaimBallot:
             else:
                 vote["error"] = job.get("error") or "no eligible unused verifier"
             votes.append(vote)
-        if len(self.slots) >= 2 and self.cfg["cross_family"]:
+        if self.cfg["per_claim"] >= 2 and len(self.slots) >= 2 and self.cfg["cross_family"]:
             first, second = self.slots[:2]
             slot_families = [first["family"], second["family"]]
             desired = {first["desired_family"], second["desired_family"]}
