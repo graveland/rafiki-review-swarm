@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_compare_pr import write_claim_attempt, write_jsonl
+from review_swarm import analysis
+from tests.test_compare_pr import gold_entry, write_claim_attempt, write_jsonl
 
 SPEC = importlib.util.spec_from_file_location(
     "check_claim_acceptance", Path(__file__).resolve().parents[1] / "tools" / "check_claim_acceptance.py")
@@ -133,7 +134,7 @@ def test_each_threshold_fails_independently(calibration, capsys, criterion):
     ("case", "case keys"), ("gold", "18 named gold cases"), ("cost", "5. UNMEASURED"),
     ("refs", "wrong head/base"), ("crosswalk", "inconsistent ordinal"), ("unknown", "known claim IDs"),
     ("support", "missing substantive cited member evidence"), ("coverage", "raw coverage differs"),
-    ("historical", "reference ordinal"), ("missing_ordinal", "1. FAIL"), ("negative_missing", "2. FAIL"),
+    ("verdict", "checklist verdict or refutation findings"), ("historical", "reference ordinal"), ("missing_ordinal", "1. FAIL"), ("negative_missing", "2. FAIL"),
 ])
 def test_missing_or_invalid_evidence_never_passes(calibration, capsys, damage, expected):
     baseline, fresh, gold, alignment, _, doc, _ = calibration
@@ -155,6 +156,11 @@ def test_missing_or_invalid_evidence_never_passes(calibration, capsys, damage, e
     elif damage == "coverage":
         path = fresh / "review/01/candidates.jsonl"
         write_jsonl(path, read_jsonl(path)[1:])
+    elif damage == "verdict":
+        path = fresh / "verify/02/claims.jsonl"
+        rows = read_jsonl(path)
+        rows[0]["verdict"] = "holds"
+        write_jsonl(path, rows)
     elif damage == "historical":
         path = baseline / "verify/02/verdicts.jsonl"
         rows = read_jsonl(path)
@@ -179,6 +185,7 @@ def test_overmerge_does_not_earn_a_correct_label(calibration, capsys):
     assert run_cli(calibration) == 1
     text = capsys.readouterr().out
     assert "S1 case labels: 5/7" in text and "ambiguous" in text
+    assert "1. PASS:" in text and "2. FAIL:" in text
 
 
 def test_split_negative_counts_any_introduced_part_even_when_ambiguous(calibration, capsys):
@@ -204,3 +211,35 @@ def test_compression_also_caps_distinct_s1_claims_with_full_ordinal_coverage(cal
     text = capsys.readouterr().out
     assert "compression 2.0; 23/23 historical S1 ordinals in 11 distinct claims" in text
     assert "1. FAIL" in text and text.count(". PASS:") == 4
+
+
+
+def test_fake_lite_driver_outputs_feed_compare_and_coverage(tmp_path, fake_rafiki, monkeypatch):
+    from tests.test_claim_stage import CLAIM, OPENAI, PANEL, cand, group, respond, setup_case, shared, vote
+
+    candidate = cand("a", "Known positive", raised_by=PANEL[0])
+    home, rdir, run, project = setup_case(tmp_path, fake_rafiki, [candidate], [CLAIM], verify_claims=True)
+    write_json(rdir / "packet/manifest.json", {"seats": {CLAIM["raised_by"]: OPENAI}})
+    pdir = home.projects / "demo"
+    (pdir / "gold").mkdir(parents=True)
+    write_json(pdir / "project.json", {"name": "demo"})
+    write_jsonl(pdir / "gold/test.jsonl", [gold_entry("known", commit=run["head"], titles=("Known positive",))])
+
+    def replies(key, _):
+        if key.startswith("checklist"):
+            return {"holds": False, "reasoning": "No grounding for the lens"}
+        if key == "merge":
+            return {"claims": [group(1, "R000001"), group(2, "R000002")]}
+        # The synthesized row has no anchor and sorts before the source candidate.
+        return (vote(verdict="not-real", severity="none") if key.startswith("vote-c01-")
+                else vote("C02"))
+
+    respond(fake_rafiki, monkeypatch, replies)
+    vdir, _ = shared(fake_rafiki, rdir, run, project)
+    [row] = analysis.compare_pr(home, [run["run_id"]])
+    assert row["raw_rows"] == row["distinct_claims"] == 2
+    assert row["precision"] == row["recall"] == 1 and row["verdict_counts"]["not-real"] == 1
+    _, raw = analysis.claim_rows(vdir)
+    acceptance.verify_coverage(rdir, vdir, {"review": "01", "verify": vdir.name}, raw)
+    [outcome] = read_jsonl(vdir / "claims.jsonl")
+    assert outcome["verdict"] == "refuted" and outcome["votes"][0]["holds"] is False

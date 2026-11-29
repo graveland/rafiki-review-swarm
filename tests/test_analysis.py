@@ -91,7 +91,8 @@ def test_claim_grade_is_attempt_scoped_and_preserves_human_annotations(tmp_path)
     first = {g["issue"]: g for g in analysis.sheet_records(rdir)}
     assert first[old["issue"]] == old and first[other["issue"]] == other
     assert first["verify/02/C01"]["grade"] == "real"
-    assert first["verify/02/C01"]["expected_verdict"] == "introduced"
+    assert first["verify/02/C01"]["gold_expected_verdict"] == "introduced"
+    assert "expected_verdict" not in first["verify/02/C01"]
     assert first["verify/02/C01"]["actual_verdict"] == "unproven"
     assert first["verify/02/C02"]["actual_verdict"] == "not-real"
     analysis.set_disposition(rdir, "verify/02/C01", "need-info", "new note")

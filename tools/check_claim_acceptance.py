@@ -138,13 +138,18 @@ def verify_coverage(rdir, vdir, chain, raw):
     refutations = []
     for row in analysis.read_object_rows(outcomes):
         votes, findings = row.get("votes"), row.get("findings")
-        require(isinstance(votes, list) and all(isinstance(v, dict) for v in votes)
+        require(isinstance(votes, list) and all(isinstance(v, dict) and "holds" in v
+                                                and (v["holds"] is None or isinstance(v["holds"], bool))
+                                                for v in votes)
                 and isinstance(findings, list) and all(isinstance(f, dict) for f in findings),
                 outcomes, "invalid checklist votes or findings")
         no_votes = sum(v.get("holds") is False for v in votes)
-        require(no_votes == len(findings) and (row.get("verdict") == "refuted") == bool(findings),
-                outcomes, "checklist refutation findings do not cover holds=false votes")
+        expected = "refuted" if no_votes else ("holds" if votes and all(v["holds"] is True for v in votes)
+                                               else "incomplete")
+        require(no_votes == len(findings) and row.get("verdict") == expected,
+                outcomes, "checklist verdict or refutation findings disagree with votes")
         refutations += findings
+
     def content(rows):
         return Counter(json.dumps({k: v for k, v in row.items() if k != "row_id"}, sort_keys=True)
                        for row in rows)
@@ -235,13 +240,15 @@ def check(baseline, run, gold_path, alignment_path):
     cost_ratio = (new_cost / base_cost if base_cost and new_cost is not None
                   and before["all_child_count"] == 22 else None)
     for label, spend in (("Baseline", before), ("Fresh", after)):
-        print(f"{label}: {spend['all_child_count']} recorded children, ${spend['all_child_dollars']}, "
+        dollars = spend["all_child_dollars"]
+        cost_text = "unmeasured" if dollars is None else f"${dollars:.4f}"
+        print(f"{label}: {spend['all_child_count']} recorded children, {cost_text}, "
               f"{spend['all_child_missing_cost']} missing cost")
     print(f"Fresh/baseline cost ratio: {cost_ratio}; baseline expects 22 child records. "
           "Cross-check all child IDs and spend against the daemon before accepting a live run.")
     criteria = (
         ("compression not accepted", ratio is not None and ratio >= 2 and not missing
-         and len(s1_claims) <= 10 and not (s1_claims & overmerges)),
+         and len(s1_claims) <= 10),
         ("S1 classification blocker", s1_correct == 7),
         ("introduced S1 blocker", not introduced_s1),
         ("S2 classification tuning", s2_correct >= 8 and not false_introductions),

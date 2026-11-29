@@ -457,14 +457,15 @@ def test_claim_metrics_use_exact_members_and_separate_classification(tmp_path):
                                    "contested": 1}
     assert r["raw_rows"] == 7 and r["distinct_claims"] == 6
     assert r["precision_numerator"] == 1 and r["precision_denominator"] == 2
-    assert r["gold_detected"] == ["positive"] and r["recall"] == 0.25
+    assert r["gold_detected"] == ["positive"] and r["recall"] is None
+    assert r["gold_positives_measured"] == 3 and r["classification_accuracy"] is None
     assert "confirmed_rows" not in r
     assert r["all_child_dollars"] is None and r["all_child_missing_cost"] == 1 and r["all_child_count"] == 2
     assert r["fundi_dollars"] == 0 and r["claude_tokens"] == 15
     cases = {c["case"]: c for c in r["classification"]}
     assert cases["C"]["observed"] == ["introduced"] and cases["S2-30"]["observed"] == ["introduced"]
     assert cases["D"]["observed"] == ["pre-existing"] == cases["S2-53"]["observed"]
-    assert cases["F"]["status"] == "missing" and "G" not in cases
+    assert cases["F"]["status"] == "unaligned" and "G" not in cases
     p = vdir / "new" / "child.json"
     p.write_text(json.dumps(child("verifier", cost=0, tin=10, tout=5)))
     assert one_row(home, run_id)["all_child_dollars"] == 0
@@ -533,7 +534,117 @@ def test_location_only_and_conflicting_members_do_not_establish_claim_identity(t
                               member("other.go", 100, "confirmed", "Exact beta")]),
     ])
     row = one_row(home, run_id)
-    assert row["precision"] is None and row["recall"] == 0
+    assert row["precision"] is None and row["recall"] is None
+    assert row["classification_correct"] is None and row["classification_accuracy"] is None
     assert row["introduced_without_grade_or_exact_gold"] == 2
     assert row["alignment_suggestions"]["C01"]["nearby"] == {"alpha": ["R000001"]}
     assert row["alignment_suggestions"]["C02"]["ambiguous"]
+
+
+@pytest.mark.parametrize("legacy_null", [False, True])
+def test_human_real_grade_counts_even_near_negative_gold(tmp_path, legacy_null):
+    from types import SimpleNamespace
+
+    gold = [dict(gold_entry(slug, titles=(slug,)), expected_verdict=verdict)
+            for slug, verdict in [("negative", "not-real"), ("old", "pre-existing")]]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id, grades=[{"issue": "verify/01/C01", "grade": "wrong"}])
+    write_claim_attempt(rdir / "verify/02", [
+        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", title)])
+        for title in ("new wording", "negative", "old")
+    ])
+    args = SimpleNamespace(run=run_id, verify="02")
+    analysis.grade(home, args)
+    assert one_row(home, run_id)["precision_numerator"] == 0
+    records = analysis.sheet_records(rdir)
+    for r in records[1:]:
+        assert "expected_verdict" not in r
+        r.update(grade="real", graded_by="reviewer", disposition="agree")
+        if legacy_null:
+            r["expected_verdict"] = None
+    write_jsonl(rdir / "grades.jsonl", records)
+    analysis.grade(home, args)
+    saved = analysis.sheet_records(rdir)
+    assert saved[0] == records[0] and all(r["disposition"] == "agree" for r in saved[1:])
+    row = one_row(home, run_id)
+    assert row["precision"] == 0.3333 and row["precision_numerator"] == 1
+    assert row["introduced_with_grade_or_exact_gold"] == 3
+    assert row["gold_detected"] == []
+    assert set(row["alignment_suggestions"]["C01"]["nearby"]) == {"negative", "old"}
+
+
+@pytest.mark.parametrize("actual, expected_recall, expected_correct", [("introduced", 1, 1), ("unproven", 0, 0)])
+def test_human_bug_aligns_semantic_rewording_without_using_location(tmp_path, actual, expected_recall,
+                                                               expected_correct):
+    home = make_home(tmp_path, [dict(gold_entry("known"), base="b" * 8)])
+    run_id = "20260101-000001"
+    key = "verify/01/C01"
+    rdir = make_run(home, run_id, grades=[{"issue": key, "grade": "real", "bug": "known",
+                                         "graded_by": "gold:old-import"}])
+    write_claim_attempt(rdir / "verify/01", [(actual, "S2" if actual == "introduced" else "none",
+                                             [member("other.go", 1, "confirmed", "reworded")])])
+    assert one_row(home, run_id)["recall"] is None
+    write_jsonl(rdir / "grades.jsonl", [{"issue": key, "grade": "real", "bug": "known"}])
+    row = one_row(home, run_id)
+    assert row["recall"] == expected_recall and row["classification_accuracy"] == expected_correct
+    assert row["classification"][0]["observed"] == [actual]
+    assert row["classification"][0]["status"] == "matched"
+
+
+@pytest.mark.parametrize("bug, issue", [(None, None), ("other", "conflicts with an exact"),
+                                        ("wrong-base", "revision-matched gold")])
+def test_nearby_suggestions_do_not_override_exact_title_or_corrupt_reviewed_alignment(tmp_path, bug, issue):
+    gold = [dict(gold_entry("exact", titles=("Exact title",)), fingerprints=None, ids=None),
+            dict(gold_entry("other", locations=("other.go:100",)), expected_verdict="not-real"),
+            dict(gold_entry("wrong-base"), base="a" * 8)]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id, grades=[{"issue": "verify/01/C01", "grade": "real", "bug": bug}])
+    write_claim_attempt(rdir / "verify/01", [
+        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "Exact title"),
+                              member("other.go", 100, "confirmed", "Nearby but unrelated")]),
+    ])
+    row = one_row(home, run_id)
+    proposal = row["alignment_suggestions"]["C01"]
+    assert proposal["nearby"] == {"other": ["R000002"]}
+    if issue:
+        assert issue in proposal["alignment_issue"] and proposal["ambiguous"]
+        assert row["precision"] is None and row["recall"] is None
+        assert row["classification"][0]["status"] == "ambiguous"
+    else:
+        assert proposal["bug"] == "exact" and not proposal["ambiguous"]
+        assert row["precision"] == 1 and row["recall"] == 1
+        assert [c["status"] for c in row["classification"]] == ["matched", "unaligned"]
+
+
+def test_legacy_negative_gold_does_not_shadow_a_positive_location_hit(tmp_path):
+    home = make_home(tmp_path, [gold_entry("positive"),
+                                dict(gold_entry("negative"), expected_verdict="not-real")])
+    run_id = "20260101-000001"
+    make_run(home, run_id, verdicts=verdict_rows([
+        ("pkg/a.go:3", "confirmed", [member("pkg/a.go", 100, "confirmed")]),
+    ]))
+    row = one_row(home, run_id)
+    assert row["recall"] == row["precision"] == 1 and row["gold_matched"] == ["positive"]
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_a_reviewed_negative_bug_never_credits_an_introduction(tmp_path, conflicting):
+    gold = [dict(gold_entry("old", titles=("old wording",)), case="D", expected_verdict="pre-existing")]
+    if conflicting:
+        gold.append(dict(gold[0], case="E", expected_verdict="introduced"))
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id, grades=[{"issue": "verify/01/C01", "grade": "real", "bug": "old"}])
+    write_claim_attempt(rdir / "verify/01", [
+        ("introduced", "S2", [member("other.go", 1, "confirmed", "updated wording")]),
+    ])
+    row = one_row(home, run_id)
+    assert row["precision_numerator"] == 0 and row["recall"] is None
+    if conflicting:
+        assert row["precision"] is None and row["classification_accuracy"] is None
+        assert all(c["status"] == "ambiguous" for c in row["classification"])
+    else:
+        assert row["precision"] == 0 and row["classification_accuracy"] == 0
+        assert row["classification"][0]["observed"] == ["introduced"]

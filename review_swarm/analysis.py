@@ -4,7 +4,9 @@ import hashlib
 import itertools
 import json
 import math
+from pathlib import Path
 import re
+import tempfile
 
 from . import pr_claims
 from .common import Fail
@@ -735,9 +737,9 @@ def propose_alignment(verdicts, raw, gold):
             direct = set()
             for slug, entries in by_slug.items():
                 for e in entries:
-                    fingerprints = [e.get("fingerprint"), *e.get("fingerprints", []), *e.get("ids", [])]
+                    fingerprints = [e.get("fingerprint"), *(e.get("fingerprints") or []), *(e.get("ids") or [])]
                     if (member["id"] and member["id"] in fingerprints) or (title and any(
-                            title == " ".join(t.casefold().split()) for t in e.get("titles", []))):
+                            title == " ".join(t.casefold().split()) for t in (e.get("titles") or []))):
                         direct.add(slug)
                         break
             for slug in direct:
@@ -752,70 +754,102 @@ def propose_alignment(verdicts, raw, gold):
                         candidates = {best["bug"]}
                 for slug in candidates:
                     nearby.setdefault(slug, []).append(rid)
-        slug = next(iter(exact)) if len(exact) == 1 and nearby.keys() <= exact.keys() else None
-        out[claim["id"]] = {"bug": slug, "exact": exact, "nearby": nearby,
-                            "ambiguous": len(exact.keys() | nearby.keys()) > 1}
+        out[claim["id"]] = {"bug": next(iter(exact)) if len(exact) == 1 else None,
+                            "exact": exact, "nearby": nearby, "ambiguous": len(exact) > 1}
     return by_slug, out
+
+
+def resolve_alignment(proposal, record, expected_by_slug):
+    """Resolve strong evidence only. A human bug must name current-revision gold."""
+    exact = proposal["exact"]
+    human = record.get("bug")
+    slug = proposal["bug"]
+    issue = None
+    if len(exact) > 1:
+        issue = "conflicting exact member identities"
+    elif human is not None and human != "":
+        if not isinstance(human, str) or human not in expected_by_slug:
+            issue = "reviewed bug is not in the run's revision-matched gold"
+        elif slug and human != slug:
+            issue = "reviewed bug conflicts with an exact member identity"
+        else:
+            slug = human
+    if slug and len(expected_by_slug[slug]) > 1:
+        issue = issue or "conflicting expected verdicts for this bug"
+    return {**proposal, "bug": None if issue else slug,
+            "reviewed_bug": human, "ambiguous": issue is not None, "alignment_issue": issue}
 
 
 def claim_comparison(attempt, verdicts, raw, gold, records):
     by_slug, proposals = propose_alignment(verdicts, raw, gold)
-    positives = {slug for slug, entries in by_slug.items()
-                 if {expected_verdict(e) for e in entries} == {"introduced"}}
+    expected_by_slug = {slug: {expected_verdict(e) for e in entries} for slug, entries in by_slug.items()}
+    positives = {slug for slug, expected in expected_by_slug.items() if expected == {"introduced"}}
     counts = dict.fromkeys((*pr_claims.VOTE_VERDICTS, "contested"), 0)
     matched, detected = set(), set()
     numerator = evidence = 0
     for claim in verdicts:
         cid, actual = claim["id"], claim["verdict"]
         counts[actual] += 1
-        proposal = proposals[cid]
+        record = records.get(claim_key(attempt, cid), {})
+        if str(record.get("graded_by") or "").startswith("gold:"):
+            record = {}  # Imported proposals are not human annotations.
+        proposal = proposals[cid] = resolve_alignment(proposals[cid], record, expected_by_slug)
         slug = proposal["bug"]
         if slug:
             matched.add(slug)
         if actual != "introduced":
             continue
-        record = records.get(claim_key(attempt, cid), {})
-        human_grade = record.get("grade") if not str(record.get("graded_by", "")).startswith("gold:") else None
-        known = bool(slug or human_grade)
-        evidence += known
-        if not proposal["ambiguous"] and (slug in positives or (
-                not slug and not proposal["nearby"] and human_grade in REAL_GRADES
-                and record.get("expected_verdict", "introduced") == "introduced")):
-            if record.get("grade") and record["grade"] not in REAL_GRADES:
-                continue
+        human_grade = record.get("grade")
+        human_negative = (human_grade in ("nit", "wrong")
+                          or record.get("expected_verdict") not in (None, "", "introduced"))
+        if human_negative:
+            evidence += 1
+            continue
+        if proposal["ambiguous"]:
+            continue
+        evidence += bool(slug or human_grade in REAL_GRADES)
+        if slug in positives or (not slug and human_grade in REAL_GRADES):
             numerator += 1
             if slug:
                 detected.add(slug)
+
     classification = []
     for e in gold:
         slug = e.get("bug")
-        hits = [c for c in verdicts if proposals[c["id"]]["bug"] == slug and slug]
-        suggestions = [c["id"] for c in verdicts
-                       if slug in proposals[c["id"]]["exact"] or slug in proposals[c["id"]]["nearby"]]
-        expected_for_slug = {expected_verdict(entry) for entry in by_slug.get(slug, [])}
-        ambiguous = bool(set(suggestions) - {c["id"] for c in hits}) or (bool(hits) and len(expected_for_slug) > 1)
+        hits = [c for c in verdicts if slug and proposals[c["id"]]["bug"] == slug]
+        strong = {cid for cid, p in proposals.items()
+                  if slug and (slug in p["exact"] or slug == p["reviewed_bug"])}
+        suggestions = [cid for cid, p in proposals.items() if cid in strong or slug in p["nearby"]]
+        ambiguous = any(proposals[cid]["ambiguous"] for cid in strong)
         observed = sorted({c["verdict"] for c in hits})
         classification.append({"case": e.get("case") or slug, "bug": slug, "stratum": e.get("stratum"),
                                "expected": expected_verdict(e), "observed": observed,
                                "claim_ids": [c["id"] for c in hits], "suggestions": suggestions,
                                "observed_by_claim": {c["id"]: c["verdict"] for c in hits},
-                               "status": "ambiguous" if ambiguous else "missing" if not hits else
-                               "split" if len(hits) > 1 else "matched"})
+                               "status": "ambiguous" if ambiguous else "split" if len(hits) > 1 else
+                               "matched" if hits else "unaligned" if verdicts else "missing"})
     m = counts["introduced"]
-    correct = sum(c["status"] not in ("missing", "ambiguous") and c["observed"] == [c["expected"]]
-                  for c in classification if c["expected"] is not None)
-    measured_cases = sum(e["expected"] is not None for e in classification)
+    expected_cases = [c for c in classification if c["expected"] is not None]
+    measured_cases = [c for c in expected_cases if c["status"] not in ("unaligned", "ambiguous")]
+    correct = sum(c["observed"] == [c["expected"]] for c in measured_cases)
+    measured_positives = {c["bug"] for c in measured_cases} & positives
+    # A complete empty artifact proves absence. Otherwise, a gold slug with no
+    # semantic alignment is not proof the reviewers missed it.
     return {"format": pr_claims.FORMAT, "verdict_counts": counts, "raw_rows": len(raw),
             "distinct_claims": len(verdicts), "gold_entries": len(gold), "gold_real": len(positives),
             "gold_matched": sorted(matched), "gold_detected": sorted(detected),
-            "recall": round(len(detected) / len(positives), 4) if positives else None,
+            "recall": round(len(detected) / len(positives), 4) if positives and measured_positives == positives
+            else None,
+            "gold_positives_measured": len(measured_positives),
             "precision": round(numerator / m, 4) if m and evidence else None,
             "precision_numerator": numerator, "precision_denominator": m,
             "introduced_with_grade_or_exact_gold": evidence,
             "introduced_without_grade_or_exact_gold": m - evidence,
-            "classification": classification, "classification_correct": correct,
-            "classification_basis": "exact member alignments proposed for human review",
-            "classification_accuracy": round(correct / measured_cases, 4) if measured_cases else None,
+            "classification": classification, "classification_correct": correct if measured_cases else None,
+            "classification_cases_measured": len(measured_cases),
+            "classification_basis": "exact verdict labels on exact member or human-reviewed alignments",
+            "classification_accuracy": round(correct / len(expected_cases), 4)
+            if expected_cases and len(measured_cases) == len(expected_cases) else None,
             "alignment_suggestions": proposals}
 
 
@@ -824,7 +858,8 @@ def grade_claims(home, rdir, run, attempts):
     records = {g["issue"]: g for g in sheet_records(rdir)}
     lines = [f"# Grading sheet: run {run['run_id']}, verify {','.join(attempts)}", "",
              'Grade each claim once: set "grade" to real | nit | wrong | mixed in grades.jsonl.',
-             "Gold alignments are proposals; check the member mechanism and consequence.", ""]
+             "Gold alignments are proposals; check the member mechanism and consequence.",
+             'For a reviewed alignment, set "bug" to the canonical gold slug and "graded_by" to a human name.', ""]
     for attempt in attempts:
         verdicts, raw = claim_rows(rdir / "verify" / attempt)
         by_slug, proposed = propose_alignment(verdicts, raw, gold)
@@ -836,8 +871,8 @@ def grade_claims(home, rdir, run, attempts):
             expected = {expected_verdict(e) for e in entries}
             expected = next(iter(expected)) if len(expected) == 1 else None
             previous = records.get(key, {})
-            rec = {"issue": key, "grade": "", "note": "", "expected_verdict": expected}
-            if entries and expected is not None and not previous.get("grade"):
+            rec = {"issue": key, "grade": "", "note": ""}
+            if entries and expected is not None and not previous.get("grade") and not previous.get("bug"):
                 rec.update({"grade": entries[0].get("grade", ""), "bug": hit["bug"],
                             "graded_by": f"gold:{entries[0].get('ref') or run.get('head')}"})
             rec.update(previous)
@@ -846,9 +881,22 @@ def grade_claims(home, rdir, run, attempts):
                         "title": claim["title"], "members": claim["members"], "fallback": claim["fallback"]})
             records[key] = rec
             lines += [f"## {key}  grade: {rec['grade'] or '___'}",
-                      f"- {claim['verdict']} / expected {rec['expected_verdict'] or '?'}: {claim['title']}",
+                      f"- {claim['verdict']} / expected {rec.get('expected_verdict') or expected or '?'}: {claim['title']}",
                       f"- Proposed member matches: {json.dumps(hit, sort_keys=True)}", ""]
-    (rdir / "grades.jsonl").write_text("".join(json.dumps(records[k]) + "\n" for k in sorted(records)))
+    path = rdir / "grades.jsonl"
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=rdir, prefix=".grades-",
+                                         delete=False) as fh:
+            tmp = Path(fh.name)
+            for key in sorted(records):
+                fh.write(json.dumps(records[key]) + "\n")
+        tmp.replace(path)
+    except OSError as e:
+        raise Fail(f"{path}: {e}") from e
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     (rdir / "grades.md").write_text("\n".join(lines))
     print(f"grade in: {rdir / 'grades.jsonl'}   (readable: {rdir / 'grades.md'})")
 
@@ -865,6 +913,10 @@ def compare_pr(home, runs) -> list[dict]:
     grading sheet called real, over the confirmed rows, and is null when nothing
     was confirmed. Both count a member of a bucket, never only the bucket's
     representative: a bucket can hold several distinct issues.
+
+    Claim runs measure introduced-only precision and require semantic alignment
+    to measure recall and exact classification. The evidence counts describe
+    partial comparisons even when a complete ratio is not available.
     """
     rows = []
     for run_id in runs:
@@ -893,9 +945,9 @@ def compare_pr(home, runs) -> list[dict]:
         grades = grades_by_issue(rdir)
         matched, confirmed, confirmed_real = set(), 0, 0
         for row in vrows:
-            hits = [h for h in (member_gold(m, gold) for m in row["members"]
+            hits = [h for h in (member_gold(m, positive_gold) for m in row["members"]
                                 if str(m.get("verdict") or "") in SHOWN_VERDICTS)
-                    if h is not None and h in positive_gold]
+                    if h is not None]
             matched |= {str(h.get("bug")) for h in hits}
             if str(row.get("verdict") or "") == "confirmed":
                 confirmed += 1
