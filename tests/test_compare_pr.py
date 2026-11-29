@@ -896,10 +896,7 @@ def test_reviewed_legacy_wrong_gold_vetoes_without_an_exact_hit(tmp_path):
 @pytest.mark.parametrize("beta_fields", [
     {"expected_verdict": "introduced"}, {"expected_verdict": "not-real"}, {"expected_verdict": "pre-existing"},
     {"grade": "wrong"}, {"grade": "nit"},
-    {"grade": "wrong", "expected_verdict": None}, {"grade": "nit", "expected_verdict": None},
-    {"grade": "wrong", "expected_verdict": ""}, {"grade": "nit", "expected_verdict": ""},
-], ids=["introduced", "not-real", "pre-existing", "legacy-wrong", "legacy-nit",
-        "null-wrong", "null-nit", "empty-wrong", "empty-nit"])
+], ids=["introduced", "not-real", "pre-existing", "legacy-wrong", "legacy-nit"])
 def test_graded_overmerge_precision_depends_on_member_gold(tmp_path, has_clean_claim, beta_fields):
     gold = [gold_entry(slug, titles=(slug,)) for slug in ("alpha", "beta", "clean")]
     gold[1].update(beta_fields)
@@ -932,6 +929,108 @@ def test_graded_overmerge_precision_depends_on_member_gold(tmp_path, has_clean_c
         assert proposal["rejected"] == rejected
         assert row["classification"][1]["expected"] == beta_verdict
         assert row["classification"][1]["status"] == ("unaligned" if rejected else "ambiguous")
+
+
+@pytest.mark.parametrize("same_member", [True, False], ids=["same-member", "distinct-members"])
+@pytest.mark.parametrize("beta_fields, beta_expected", [
+    pytest.param({"expected_verdict": "introduced", "grade": "wrong"}, "introduced", id="introduced"),
+    pytest.param({"expected_verdict": "not-real"}, "not-real", id="not-real"),
+    pytest.param({"expected_verdict": "pre-existing"}, "pre-existing", id="pre-existing"),
+    pytest.param({"grade": "wrong"}, None, id="legacy-wrong"),
+    pytest.param({"grade": "nit"}, None, id="legacy-nit"),
+    pytest.param({"grade": "real"}, "introduced", id="legacy-real"),
+])
+@pytest.mark.parametrize("grade", ["real", "wrong", "nit", None], ids=["real", "wrong", "nit", "unset"])
+@pytest.mark.parametrize("reviewed", ["alpha", "beta", None], ids=["review-alpha", "review-beta", "no-review"])
+def test_claim_identity_and_human_grade_matrix(tmp_path, same_member, beta_fields, beta_expected, grade, reviewed):
+    # A reviewed same-member choice alone determines both rejection and veto.
+    # Without that choice, neither grades nor expected labels can pick a slug.
+    # All strong candidates then count: reject only if all are positive; any
+    # negative prevents unaligned real precision credit. Only a mapped positive
+    # can earn detection credit, and unreviewed misses do not measure recall.
+    titles = ["Shared", "Shared"] if same_member else ["Alpha", "Beta"]
+    home = make_home(tmp_path, [gold_entry("alpha", titles=(titles[0],)),
+                                dict(gold_entry("beta", titles=(titles[1],)), **beta_fields)])
+    run_id = "20260101-000001"
+    grade_record = {"issue": "verify/01/C01"}
+    if grade is not None:
+        grade_record["grade"] = grade
+    if reviewed is not None:
+        grade_record["bug"] = reviewed
+    rdir = make_run(home, run_id, grades=[grade_record])
+    findings = [member("pkg/a.go", 100, "confirmed", titles[0])]
+    if not same_member:
+        findings.append(member("other.go", 120, "confirmed", titles[1]))
+    write_claim_attempt(rdir / "verify/01", [("introduced", "S2", findings)])
+
+    row = one_row(home, run_id)
+    expected = {"alpha": "introduced", "beta": beta_expected}
+    gold_positives = 1 + (beta_expected == "introduced")
+    choice = reviewed if same_member else None
+    negative_grade = grade in ("wrong", "nit")
+    if choice:
+        positive_choice = expected[choice] == "introduced"
+        rejected = negative_grade and positive_choice
+        mapped = None if rejected else choice
+        precision = int(positive_choice and not negative_grade)
+    else:
+        rejected = negative_grade and gold_positives == 2
+        mapped = None
+        precision = int(gold_positives == 2) if grade == "real" else 0 if negative_grade else None
+    ambiguous = choice is None and not rejected
+    issue = ("alignment rejected by human grade" if rejected else None if choice else
+             "reviewed bug conflicts with an exact member identity" if reviewed else
+             "conflicting exact member identities")
+    assert row["alignment_suggestions"]["C01"] == {
+        "bug": mapped, "reviewed_bug": reviewed, "rejected": rejected, "ambiguous": ambiguous,
+        "alignment_issue": issue, "nearby": {},
+        "exact": {"alpha": ["R000001"], "beta": ["R000001" if same_member else "R000002"]},
+    }
+    assert row["precision"] == precision
+    assert row["precision_numerator"] == (precision or 0) and row["precision_denominator"] == 1
+    assert row["introduced_with_grade_or_exact_gold"] == int(precision is not None)
+    assert row["gold_matched"] == ([mapped] if mapped else [])
+    detected = mapped is not None and expected[mapped] == "introduced"
+    assert row["gold_detected"] == ([mapped] if detected else [])
+    assert row["gold_real"] == gold_positives and row["gold_positives_measured"] == int(detected)
+    assert row["recall"] == (1.0 if detected and gold_positives == 1 else None)
+
+    assert [case["bug"] for case in row["classification"]] == ["alpha", "beta"]
+    for case in row["classification"]:
+        matched = case["bug"] == mapped
+        assert case["expected"] == expected[case["bug"]]
+        assert case["status"] == ("ambiguous" if ambiguous else "matched" if matched else "unaligned")
+        assert case["observed"] == (["introduced"] if matched else [])
+        assert case["claim_ids"] == (["C01"] if matched else [])
+        assert case["observed_by_claim"] == ({"C01": "introduced"} if matched else {})
+        assert case["suggestions"] == ["C01"]
+    measured = mapped is not None and expected[mapped] is not None
+    assert row["classification_cases_measured"] == int(measured)
+    assert row["classification_correct"] == (int(detected) if measured else None)
+    assert row["classification_accuracy"] == (1.0 if detected and beta_expected is None else None)
+
+
+@pytest.mark.parametrize("value", [None, "", " ", "bogus", "Introduced", " introduced ", False, 1, [], {}])
+@pytest.mark.parametrize("grade", ["real", "wrong", "nit"])
+def test_present_gold_expected_verdict_requires_an_exact_label(tmp_path, grade, value):
+    # Only omission allows fallback to legacy grade; neither null nor any other
+    # invalid value may change metrics or leak into the grading sheet.
+    home = make_home(tmp_path, [dict(gold_entry("known", grade=grade), case="A", expected_verdict=value)])
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id, verdicts=verdict_rows([
+        ("legacy", "confirmed", [member("pkg/a.go", 100, "confirmed", "a title")]),
+    ]))
+    pattern = r"/gold: case 'A': expected_verdict must be one of introduced, pre-existing, not-real, unproven, contested"
+    with pytest.raises(Fail, match=pattern):
+        one_row(home, run_id)  # Legacy compare must not silently drop malformed gold either.
+    write_claim_attempt(rdir / "verify/01", [
+        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "a title")]),
+    ])
+    with pytest.raises(Fail, match=pattern):
+        one_row(home, run_id)
+    with pytest.raises(Fail, match=pattern):
+        analysis.grade(home, SimpleNamespace(run=run_id, verify="01"))
+    assert not (rdir / "grades.jsonl").exists()
 
 
 @pytest.mark.parametrize("value", ["Missing", "absent", True, None, 0])

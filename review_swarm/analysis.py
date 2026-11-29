@@ -719,10 +719,14 @@ def project_gold(home, rdir, run, *, require_slug=False):
     entries = gold_for_head(read_gold(pdir), run.get("head"))
     base = str(run.get("base") or "")
     entries = [e for e in entries if "base" not in e or (e["base"] and base.startswith(str(e["base"])))]
-    if require_slug:
-        for e in entries:
-            if not isinstance(e.get("bug"), str) or not e["bug"].strip():
-                raise Fail(f"{pdir / 'gold'}: case {e.get('case')!r} needs a nonempty bug slug")
+    allowed = (*pr_claims.VOTE_VERDICTS, "contested")
+    for e in entries:
+        if require_slug and (not isinstance(e.get("bug"), str) or not e["bug"].strip()):
+            raise Fail(f"{pdir / 'gold'}: case {e.get('case')!r} needs a nonempty bug slug")
+        if "expected_verdict" in e and e["expected_verdict"] not in allowed:
+            case = e.get("case") or e.get("bug")
+            raise Fail(f"{pdir / 'gold'}: case {case!r}: expected_verdict must be one of "
+                       f"{', '.join(allowed)}; got {e['expected_verdict']!r}")
     return name, entries
 
 
@@ -801,17 +805,16 @@ def resolve_alignment(proposal, record, expected_by_slug, positives, legacy_nega
         issue = "conflicting exact member identities"
     if slug and len(expected_by_slug[slug]) > 1:
         issue = issue or "conflicting expected verdicts for this bug"
-    # Reject positive alignments only. Keep negative observations (including
-    # false introductions) and conflicts that cannot be resolved to a positive.
-    rejected = bool(human_rejection and strong and strong <= positives)
+    # Use the same evidence for rejection and veto, before rejection can set
+    # an issue of its own. A resolved identity supersedes the alternatives;
+    # unresolved alignment retains every exact or valid reviewed candidate.
+    hits = {slug} if slug and not issue else strong
+    rejected = bool(human_rejection and hits and hits <= positives)
     if rejected:
         reason = f"alignment rejected by human {human_rejection}"
         issue = f"{issue}; {reason}" if invalid_human else reason
-    # Once resolved, only the aligned slug can veto precision. If alignment
-    # is unresolved, any exact or reviewed gold candidate can still veto it.
-    hits = {slug} if slug and not issue else strong
     nonpositive_gold = bool(hits & legacy_negatives) or any(
-        expected not in (None, "", "introduced")
+        expected not in (None, "introduced")
         for candidate in hits for expected in expected_by_slug[candidate])
     return {**proposal, "bug": None if issue else slug,
             "reviewed_bug": human, "ambiguous": bool(issue) and not rejected,
@@ -823,7 +826,7 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
     expected_by_slug = {slug: {expected_verdict(e) for e in entries} for slug, entries in by_slug.items()}
     positives = {slug for slug, expected in expected_by_slug.items() if expected == {"introduced"}}
     legacy_negatives = {slug for slug, entries in by_slug.items() if any(
-        expected_verdict(e) in (None, "") and e.get("grade") in ("wrong", "nit") for e in entries)}
+        "expected_verdict" not in e and e.get("grade") in ("wrong", "nit") for e in entries)}
     counts = dict.fromkeys((*pr_claims.VOTE_VERDICTS, "contested"), 0)
     matched, detected = set(), set()
     numerator = evidence = 0
