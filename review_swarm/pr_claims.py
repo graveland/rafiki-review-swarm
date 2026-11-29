@@ -1,0 +1,361 @@
+"""Claim identity, verifier selection, and the shared claim-v1 disk contract."""
+
+from collections import Counter
+from copy import deepcopy
+from itertools import chain
+import json
+from pathlib import Path
+import re
+
+
+SEVERITIES = ("S1", "S2", "S3", "none")
+VOTE_VERDICTS = ("introduced", "pre-existing", "not-real", "unproven")
+FORMAT = "claim-v1"
+_CLAIM_ID = re.compile(r"C[0-9]+")
+_ROW_ID = re.compile(r"R[0-9]{6,}")
+_TEXT_FIELDS = ("title", "mechanism", "consequence")
+_CANONICAL_FIELDS = (*_TEXT_FIELDS, "file", "line", "members", "representative", "fallback")
+_KNOWN_FAMILIES = {"openai", "anthropic"}
+
+
+def _positive_int(value):
+    return type(value) is int and value > 0
+
+
+def _line(value):
+    return type(value) is int and value >= 0
+
+
+def _present(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def verify_config(prd, tier, mode):
+    """Overlay independently validated opt-in blocks for the selected tier."""
+    if mode == "design":
+        return None
+    sections = [("verify", prd)]
+    tier_section = prd.get(tier)
+    if isinstance(tier_section, dict):
+        sections.append((f"{tier}.verify", tier_section))
+    cfg = {"per_claim": 1 if tier == "lite" else 2,
+           "escalate": ["S1"] if tier == "lite" else [], "escalate_to": 2,
+           "compare_base": True, "cross_family": True}
+    enabled = False
+    for label, section in sections:
+        if "verify" not in section:
+            continue
+        enabled = True
+        block = section["verify"]
+        if not isinstance(block, dict):
+            raise ValueError(f"{label} must be an object")
+        for key, value in block.items():
+            path = f"{label}.{key}"
+            if key not in cfg:
+                raise ValueError(f"{path}: unknown key")
+            if key in ("per_claim", "escalate_to") and not _positive_int(value):
+                raise ValueError(f"{path} must be a positive integer")
+            if key in ("compare_base", "cross_family") and type(value) is not bool:
+                raise ValueError(f"{path} must be a boolean")
+            if key == "escalate":
+                if (not isinstance(value, list) or any(s not in SEVERITIES[:3] for s in value)
+                        or len(value) != len(set(value))):
+                    raise ValueError(f"{path} must be a list of distinct S1, S2, or S3 values")
+                value = value.copy()
+            cfg[key] = value
+    return cfg if enabled else None
+
+
+def snapshot_rows(candidates, refutations):
+    """Copy each raw occurrence, including rows with identical legacy IDs."""
+    return [dict(deepcopy(row), row_id=f"R{i:06d}")
+            for i, row in enumerate(chain(candidates, refutations), 1)]
+
+
+def file_buckets(rows):
+    """Order raw rows by normalized file key, legacy ID, then occurrence ID."""
+    buckets = {}
+    for row in rows:
+        buckets.setdefault(str(row.get("file") or ""), []).append(row)
+    return [{"file": file, "rows": sorted(buckets[file],
+                                         key=lambda r: (str(r.get("id") or ""), r["row_id"]))}
+            for file in sorted(buckets)]
+
+
+def _claim_problem(claim, known):
+    if not isinstance(claim, dict):
+        return "claim must be an object"
+    issues = []
+    if not _matches(_CLAIM_ID, claim.get("id")):
+        issues.append("invalid claim id")
+    for field in _TEXT_FIELDS:
+        if not _present(claim.get(field)):
+            issues.append(f"{field} must be a nonempty string")
+    if not isinstance(claim.get("file"), str):
+        issues.append("file must be a string")
+    if not _line(claim.get("line")):
+        issues.append("line must be a nonnegative integer")
+    members = claim.get("members")
+    if not isinstance(members, list) or not members or not all(isinstance(m, str) for m in members):
+        issues.append("members must be a nonempty list of row IDs")
+    else:
+        unknown = sorted(set(members) - known)
+        if unknown:
+            issues.append(f"unknown member IDs {unknown!r}")
+        if claim.get("representative") not in members:
+            issues.append("representative must be a member")
+    return "; ".join(issues)
+
+
+def _singleton(row):
+    file = row.get("file")
+    line = row.get("line")
+    texts = (str(row[src]) if row.get(src) is not None else "" for src in ("title", "claim", "evidence"))
+    fields = {dst: text if text.strip() else "Not supplied" for dst, text in zip(_TEXT_FIELDS, texts)}
+    return {**fields, "file": file if isinstance(file, str) else "", "line": line if _line(line) else 0,
+            "members": [row["row_id"]], "representative": row["row_id"], "fallback": True}
+
+
+def merge_claims(rows, doc):
+    """Keep only sound membership groups and account for every remaining row."""
+    by_id = {r["row_id"]: r for bucket in file_buckets(rows) for r in bucket["rows"]}
+    order = {row_id: i for i, row_id in enumerate(by_id)}
+    known = set(by_id)
+    notes = []
+    proposed = doc.get("claims") if isinstance(doc, dict) else None
+    if not isinstance(proposed, list):
+        notes.append(f"merge response must contain a claims list; affected rows {list(by_id)!r}")
+        proposed = []
+
+    # Count occurrences even in groups that fail validation, so their duplicate
+    # memberships cannot make another group appear unambiguous.
+    def member_ids(group):
+        members = group.get("members") if isinstance(group, dict) else None
+        return [m for m in members if isinstance(m, str)] if isinstance(members, list) else []
+
+    counts = Counter(m for group in proposed for m in member_ids(group))
+    claim_ids = Counter(g["id"] for g in proposed
+                        if isinstance(g, dict) and _matches(_CLAIM_ID, g.get("id")))
+    claims = []
+    retained = set()
+    mentioned = set()
+    for i, group in enumerate(proposed):
+        members = member_ids(group)
+        mentioned.update(members)
+        claim_id = group.get("id") if isinstance(group, dict) else None
+        problems = [_claim_problem(group, known)]
+        if _matches(_CLAIM_ID, claim_id) and claim_ids[claim_id] > 1:
+            problems.append("duplicate claim id")
+        duplicates = sorted({m for m in members if counts[m] > 1})
+        if duplicates:
+            problems.append(f"duplicate membership {duplicates!r}")
+        if reason := "; ".join(filter(None, problems)):
+            notes.append(f"claims[{i}] ({claim_id!r}), affected rows {members!r}: {reason}")
+            continue
+        claims.append({**{k: group[k] for k in _CANONICAL_FIELDS if k not in ("members", "fallback")},
+                       "members": sorted(members, key=order.__getitem__), "fallback": False})
+        retained.update(members)
+
+    for row_id, row in by_id.items():
+        if row_id not in retained:
+            reason = "no valid group" if row_id in mentioned else "missing from merge claims"
+            notes.append(f"{row_id}: {reason}; kept as singleton")
+            claims.append(_singleton(row))
+    claims.sort(key=lambda c: order[c["members"][0]])
+    return [dict(claim, id=f"C{i:02d}") for i, claim in enumerate(claims, 1)], notes
+
+
+def claim_sources(members, delivery_of):
+    """Collapse fork deliveries for display without changing the raising seats."""
+    sources = set()
+    for member in members:
+        seats = member.get("raised_by") or []
+        if isinstance(seats, str):
+            seats = [seats]
+        sources.update("lite-fork" if delivery_of.get(seat) == "fork" else seat
+                       for seat in seats if _present(seat))
+    return sorted(sources)
+
+
+def model_family(kind, model):
+    """Classify known routes without inferring independence from a seat name."""
+    route = model.split("[", 1)[0] if isinstance(model, str) else ""
+    if kind == "claude" or route.startswith("anthropic/"):
+        return "anthropic"
+    if route.startswith(("gpt/", "gptapi/")):
+        return "openai"
+    return "unknown"
+
+
+def choose_verifier(seats, raisers, used, *, cross_family, opposite_of=None):
+    """Pick from unused non-raisers, with stable configured-order tie breaks."""
+    raising_families = _KNOWN_FAMILIES.intersection(raisers.values())
+    used_families = {family for seat, family in seats if seat in used and family in _KNOWN_FAMILIES}
+
+    def rank(candidate):
+        _, family = candidate
+        known = family in _KNOWN_FAMILIES
+        opposite = (opposite_of in _KNOWN_FAMILIES and known and family != opposite_of)
+        outside = cross_family and known and family not in raising_families
+        diverse = cross_family and bool(used_families) and known and family not in used_families
+        claude = cross_family and raising_families == _KNOWN_FAMILIES and family == "anthropic"
+        return not opposite, not outside, not diverse, not claude
+
+    return min((s for s in seats if s[0] not in raisers and s[0] not in used), key=rank, default=None)
+
+
+def validate_vote(claim_id, raw, *, compare_base):
+    """Check shape and evidence presence, not the accuracy of a quotation."""
+    if not isinstance(raw, dict):
+        raise ValueError("vote must be an object")
+    if raw.get("claim_id") != claim_id:
+        raise ValueError(f"claim_id must match {claim_id!r}")
+    verdict, severity = raw.get("verdict"), raw.get("severity")
+    if verdict not in VOTE_VERDICTS:
+        raise ValueError("invalid verdict")
+    if severity not in SEVERITIES:
+        raise ValueError("invalid severity")
+    for key in ("trigger", "base", "refutation"):
+        if not isinstance(raw.get(key), str):
+            raise ValueError(f"{key} must be a string")
+    checked = raw.get("checked")
+    if not isinstance(checked, list) or not all(isinstance(item, str) for item in checked):
+        raise ValueError("checked must be a list of strings")
+    if verdict in ("introduced", "pre-existing"):
+        if not compare_base:
+            raise ValueError("compare_base is required for a positive verdict")
+        for key in ("trigger", "base"):
+            if not _present(raw[key]):
+                raise ValueError(f"{key} evidence must be nonempty for a positive verdict")
+        if not any(_present(item) for item in checked):
+            raise ValueError("checked must contain evidence for a positive verdict")
+        if verdict == "introduced" and severity == "none":
+            raise ValueError("introduced requires severity S1, S2, or S3")
+        if verdict == "pre-existing" and severity == "S1":
+            raise ValueError("pre-existing cannot have severity S1")
+    if verdict == "not-real" and not _present(raw["refutation"]):
+        raise ValueError("not-real requires a nonempty refutation")
+    return raw
+
+
+def required_votes(cfg, first):
+    """Escalate only for a valid qualifying vote in the first baseline slot."""
+    baseline = cfg["per_claim"]
+    if first and first["verdict"] == "introduced" and first["severity"] in cfg["escalate"]:
+        return max(baseline, cfg["escalate_to"])
+    return baseline
+
+
+def aggregate_votes(votes, required):
+    """Aggregate validated votes; a missing slot contributes no verdict."""
+    valid = [vote for vote in votes if vote is not None]
+    verdicts = {vote["verdict"] for vote in valid}
+    if len(verdicts) > 1:
+        return "contested", "none"
+    if not valid or len(valid) < required:
+        return "unproven", "none"
+    verdict = verdicts.pop()
+    if verdict in ("not-real", "unproven"):
+        return verdict, "none"
+    return verdict, max((v["severity"] for v in valid), key=SEVERITIES.index)
+
+
+def _decode(text, path, line=None):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path}:{line or exc.lineno}: {exc.msg}") from exc
+
+
+def _read(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def _require(test, where, reason):
+    if not test:
+        raise ValueError(f"{where}: {reason}")
+
+
+def _versioned_object(doc, where):
+    _require(isinstance(doc, dict) and doc.get("format") == FORMAT, where,
+             f"expected an object with format {FORMAT!r}")
+
+
+def _claim_order(claim):
+    digits = claim["id"][1:].lstrip("0")
+    return len(digits), digits
+
+
+def load_claim_rows(vdir):
+    """Read a claim-v1 attempt, rejecting incomplete or inconsistent artifacts."""
+    vdir = Path(vdir)
+    state_path = vdir / "state.json"
+    _versioned_object(_decode(_read(state_path), state_path), state_path)
+    merge_path = vdir / "merge.json"
+    merge = _decode(_read(merge_path), merge_path)
+    _versioned_object(merge, merge_path)
+    for key in ("rows", "claims", "notes"):
+        _require(isinstance(merge.get(key), list), merge_path, f"{key} must be a list")
+
+    raw_by_row_id = {}
+    for i, row in enumerate(merge["rows"]):
+        where = f"{merge_path} rows[{i}]"
+        _require(isinstance(row, dict), where, "row must be an object")
+        row_id = row.get("row_id")
+        _require(_matches(_ROW_ID, row_id), where, "invalid row_id")
+        _require(isinstance(row.get("id"), str), where, "legacy id must be a string")
+        _require(row_id not in raw_by_row_id, where, f"duplicate row_id {row_id!r}")
+        raw_by_row_id[row_id] = row
+
+    claims = {}
+    known = set(raw_by_row_id)
+    seen_members = set()
+    for i, claim in enumerate(merge["claims"]):
+        where = f"{merge_path} claims[{i}]"
+        problem = _claim_problem(claim, known)
+        _require(not problem, where, problem)
+        _require(type(claim.get("fallback")) is bool, where, "fallback must be a boolean")
+        claim_id = claim["id"]
+        _require(claim_id not in claims, where, f"duplicate claim id {claim_id!r}")
+        claims[claim_id] = claim
+        for row_id in claim["members"]:
+            _require(row_id not in seen_members, where, f"duplicate membership for {row_id!r}")
+            seen_members.add(row_id)
+    _require(seen_members == known, merge_path, f"rows missing from claims: {sorted(known - seen_members)!r}")
+
+    verdict_path = vdir / "verdicts.jsonl"
+    verdicts = {}
+    lines = _read(verdict_path).split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for i, text in enumerate(lines, 1):
+        where = f"{verdict_path}:{i}"
+        verdict = _decode(text, verdict_path, i)
+        _versioned_object(verdict, where)
+        claim_id = verdict.get("id")
+        _require(isinstance(claim_id, str) and claim_id in claims, where, f"unknown claim id {claim_id!r}")
+        _require(claim_id not in verdicts, where, f"duplicate verdict for {claim_id!r}")
+        canonical = claims[claim_id]
+        for key in _CANONICAL_FIELDS:
+            value = verdict.get(key)
+            _require(type(value) is type(canonical[key]) and value == canonical[key], where,
+                     f"{claim_id} {key} does not match merge.json")
+        _require(verdict.get("verdict") in (*VOTE_VERDICTS, "contested"), where, "invalid verdict")
+        for key in ("severity", "raised_severity"):
+            _require(verdict.get(key) in SEVERITIES, where, f"invalid {key}")
+        _require(isinstance(verdict.get("votes"), list), where, "votes must be a list")
+        for key in ("sources", "raised_by"):
+            values = verdict.get(key)
+            _require(isinstance(values, list) and all(isinstance(v, str) for v in values),
+                     where, f"{key} must be a list of strings")
+        verdicts[claim_id] = verdict
+    _require(verdicts.keys() == claims.keys(), verdict_path,
+             f"missing verdicts for {sorted(claims.keys() - verdicts.keys())!r}")
+    return sorted(verdicts.values(), key=_claim_order), raw_by_row_id

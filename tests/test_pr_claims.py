@@ -1,0 +1,326 @@
+import json
+import re
+from collections import Counter
+from copy import deepcopy
+
+import pytest
+
+from review_swarm import pr_claims as pc
+
+
+@pytest.mark.parametrize("tier,mode,per_claim,escalate", [("lite", "pr", 1, ["S1"]),
+                                                       ("full", "pr", 2, []),
+                                                       ("full", "delta", 2, [])])
+def test_verify_config_defaults(tier, mode, per_claim, escalate):
+    assert pc.verify_config({"verify": {}}, tier, mode) == {
+        "per_claim": per_claim, "escalate": escalate, "escalate_to": 2,
+        "compare_base": True, "cross_family": True,
+    }
+    assert pc.verify_config({tier: {"verify": {}}}, tier, mode) is not None
+
+
+def test_config_is_opt_in_and_overlaid_fieldwise():
+    assert pc.verify_config({"full": {"verify": {}}}, "lite", "pr") is None
+    assert pc.verify_config({"verify": None}, "full", "design") is None
+    prd = {"verify": {"per_claim": 4, "escalate": ["S1", "S3"], "cross_family": False},
+           "lite": {"verify": {"escalate": [], "escalate_to": 1, "compare_base": False}}}
+    assert pc.verify_config(prd, "lite", "pr") == {
+        "per_claim": 4, "escalate_to": 1, "escalate": [], "cross_family": False, "compare_base": False,
+    }
+    pc.verify_config(prd, "full", "delta")["escalate"].clear()
+    assert pc.verify_config(prd, "full", "delta")["escalate"] == ["S1", "S3"]
+    lite = {"verify": {}}
+    pc.verify_config(lite, "lite", "pr")["escalate"].clear()
+    assert pc.verify_config(lite, "lite", "pr")["escalate"] == ["S1"]
+
+
+@pytest.mark.parametrize("block,key", [(None, "verify"), ([], "verify"), ({"extra": 1}, "extra"),
+    ({"per_claim": 0}, "per_claim"), ({"per_claim": True}, "per_claim"),
+    ({"per_claim": 1.2}, "per_claim"), ({"escalate_to": -1}, "escalate_to"),
+    ({"escalate_to": False}, "escalate_to"), ({"compare_base": 0}, "compare_base"),
+    ({"cross_family": "false"}, "cross_family"), ({"escalate": "S1"}, "escalate"),
+    ({"escalate": ["S1", "S1"]}, "escalate"), ({"escalate": ["none"]}, "escalate"),
+    ({"escalate": [["S1"]]}, "escalate")])
+@pytest.mark.parametrize("tier_local", [False, True])
+def test_invalid_configs_do_not_enable_verification(block, key, tier_local):
+    prd = {"verify": block}
+    if tier_local:
+        prd = {"full": prd}
+    with pytest.raises(ValueError, match=key):
+        pc.verify_config(prd, "full", "delta")
+
+
+def row(file="a.py", **fields):
+    return {"id": "same-fingerprint", "title": "Title", "claim": "Claim", "evidence": "Evidence",
+            "file": file, "line": 7, **fields}
+
+
+def group(*members, **fields):
+    return {"id": "C77", "title": "Title", "mechanism": "Mechanism", "consequence": "Consequence",
+            "file": "a.py", "line": 7, "members": list(members), "representative": members[0], **fields}
+
+
+def assert_bijection(rows, claims):
+    assert Counter(m for c in claims for m in c["members"]) == Counter(r["row_id"] for r in rows)
+
+
+def test_snapshot_and_merge_use_occurrences_not_legacy_ids_or_locations():
+    a, b, c, d = row("b.py"), row(), row(), row(None, id="another")
+    c["extra_evidence"] = {"citations": ["x:7"]}
+    rows = pc.snapshot_rows([a, b, c], [d])
+    assert rows == [{**r, "row_id": f"R{i:06d}"} for i, r in enumerate((a, b, c, d), 1)]
+    assert rows[2]["extra_evidence"] is not c["extra_evidence"]
+    assert pc.file_buckets(rows) == [{"file": "", "rows": [rows[3]]},
+                                     {"file": "a.py", "rows": rows[1:3]},
+                                     {"file": "b.py", "rows": [rows[0]]}]
+    doc = {"claims": [group("R000003", id="C789"),
+                      group("R000001", "R000002", file="b.py")]}
+    claims, notes = pc.merge_claims(rows, doc)
+    assert [c["id"] for c in claims] == ["C01", "C02", "C03"]
+    assert [c["members"] for c in claims] == [["R000004"], ["R000002", "R000001"], ["R000003"]]
+    assert [c["fallback"] for c in claims] == [True, False, False]
+    assert claims[1]["representative"] == "R000001"
+    assert claims[0]["file"] == "" and rows[3]["file"] is None
+    assert any("R000004" in n and "missing" in n for n in notes)
+    assert_bijection(rows, claims)
+    assert pc.merge_claims(list(reversed(rows)), doc) == (claims, notes)
+    assert pc.merge_claims(rows, {"claims": list(reversed(doc["claims"]))})[0] == claims
+
+
+def test_bucket_order_uses_legacy_id_before_row_id():
+    rows = pc.snapshot_rows([row(id="z"), row(id="a"), row(id="a")], [])
+    assert pc.file_buckets(rows)[0]["rows"] == [rows[1], rows[2], rows[0]]
+
+
+@pytest.mark.parametrize("bad,reason", [
+    (group("R000001", "R000002", title=""), "title"),
+    (group("R000001", "R000099"), "unknown member"),
+    (group("R000001", "R000001"), "duplicate membership"),
+    (group("R000001", representative="R000002"), "representative"),
+    (group("R000001", mechanism=None), "mechanism"),
+    (group("R000001", consequence="  "), "consequence"),
+    (group("R000001", file=None), "file"),
+    (group("R000001", line=True), "line"),
+    (group("R000001", line=-1), "line"),
+    (group("R000001", id="X77"), "claim id"),
+    ({**group("R000001"), "members": []}, "members"),
+    ({**group("R000001"), "members": ["R000001", {}]}, "members"),
+    ("not a group", "object"),
+])
+def test_bad_groups_do_not_discard_rows_or_contaminate_unaffected_groups(bad, reason):
+    rows = pc.snapshot_rows([row(), row(), row()], [])
+    claims, notes = pc.merge_claims(rows, {"claims": [bad, group("R000003", id="C9")]})
+    assert_bijection(rows, claims)
+    assert [c["fallback"] for c in claims] == [True, True, False]
+    assert any(reason in note for note in notes)
+
+
+def test_duplicates_invalidate_all_implicated_groups_even_if_one_is_malformed():
+    rows = pc.snapshot_rows([row()] * 5, [])
+    claims, notes = pc.merge_claims(rows, {"claims": [
+        group("R000001", "R000002", line=False), group("R000002", "R000003", id="C78"),
+        group("R000004", "R000004", id="C79"), group("R000005", id="C80"),
+    ]})
+    assert_bijection(rows, claims)
+    assert [c["fallback"] for c in claims] == [True, True, True, True, False]
+    assert sum("duplicate membership" in note for note in notes) == 3
+
+
+def test_duplicate_proposed_claim_ids_reject_both_groups():
+    rows = pc.snapshot_rows([row(), row()], [])
+    claims, notes = pc.merge_claims(rows, {"claims": [group("R000001"), group("R000002")]})
+    assert_bijection(rows, claims)
+    assert all(c["fallback"] for c in claims)
+    assert sum("duplicate claim id" in note for note in notes) == 2
+
+
+@pytest.mark.parametrize("doc", [None, [], {}, {"claims": {}}, {"claims": None}])
+def test_invalid_or_absent_merge_falls_back_with_friction(doc):
+    rows = pc.snapshot_rows([row(title=None, claim="", evidence=None)], [])
+    claims, notes = pc.merge_claims(rows, doc)
+    assert_bijection(rows, claims)
+    assert claims == [group("R000001", id="C01", title="Not supplied", mechanism="Not supplied",
+                            consequence="Not supplied", fallback=True)]
+    assert notes and "R000001" in notes[0]
+
+
+def test_empty_merge_and_large_numeric_claim_order():
+    assert pc.merge_claims([], {"claims": []}) == ([], [])
+    rows = pc.snapshot_rows([row()] * 101, [])
+    claims, notes = pc.merge_claims(rows, {"claims": []})
+    assert_bijection(rows, claims)
+    assert [c["id"] for c in claims[-3:]] == ["C99", "C100", "C101"]
+    assert all(c["fallback"] for c in claims) and len(notes) == 101
+
+
+def test_sources_display_forks_once_and_keep_independent_and_checklist_presets():
+    members = [{"raised_by": "fork-a"}, {"raised_by": "fork-b"},
+               {"raised_by": ["independent", "independent"]},
+               {"raised_by": "checklist-verifier", "source": "claim:some-lens"}]
+    assert pc.claim_sources(members, {"fork-a": "fork", "fork-b": "fork",
+                                      "independent": "independent"}) == [
+        "checklist-verifier", "independent", "lite-fork",
+    ]
+    assert members[0]["raised_by"] != members[1]["raised_by"]
+
+
+@pytest.mark.parametrize("kind,model,family", [
+    ("fundi", "gpt/gpt-large[sort=price]", "openai"), ("fundi", "gptapi/latest", "openai"),
+    ("claude", None, "anthropic"), ("fundi", "anthropic/latest[prefer=vendor]", "anthropic"),
+    ("fundi", None, "unknown"), ("fundi", "gpt-largest", "unknown"),
+    ("fundi", "model[prefer=anthropic/]", "unknown"),
+])
+def test_model_family(kind, model, family):
+    assert pc.model_family(kind, model) == family
+
+
+GPT = ("verify-g", "openai")
+CLAUDE = ("verify-c", "anthropic")
+UNKNOWN = ("verify-u", "unknown")
+GPT2 = ("verify-g-alt", "openai")
+CLAUDE2 = ("verify-c-alt", "anthropic")
+
+
+@pytest.mark.parametrize("seats,raisers,used,cross,opposite,expected", [
+    ([GPT, CLAUDE], {"r": "openai"}, set(), True, None, CLAUDE),
+    ([CLAUDE, GPT], {"r": "anthropic"}, set(), True, None, GPT),
+    ([GPT, CLAUDE], {"r": "openai", "s": "anthropic"}, set(), True, None, CLAUDE),
+    ([CLAUDE, GPT], {"r": "openai", "s": "anthropic"}, {CLAUDE[0]}, True, None, GPT),
+    ([CLAUDE, CLAUDE2, GPT], {"r": "openai"}, {CLAUDE[0]}, True, None, CLAUDE2),
+    ([GPT, GPT2, CLAUDE], {"r": "unknown"}, {GPT[0]}, True, None, CLAUDE),
+    ([UNKNOWN, GPT, CLAUDE], {"r": "unknown"}, set(), True, None, GPT),
+    ([GPT, CLAUDE], {GPT[0]: "unknown"}, set(), True, None, CLAUDE),
+    ([GPT, CLAUDE], {GPT[0]: "openai"}, {CLAUDE[0]}, True, None, None),
+    ([GPT, CLAUDE], {"r": "openai"}, set(), False, None, GPT),
+    ([GPT, CLAUDE], {"r": "anthropic"}, set(), True, "openai", CLAUDE),
+    ([UNKNOWN, GPT, CLAUDE], {}, set(), False, "openai", CLAUDE),
+    ([UNKNOWN, GPT], {}, set(), True, "unknown", GPT),
+    ([UNKNOWN], {}, set(), True, "openai", UNKNOWN),
+])
+def test_choose_verifier(seats, raisers, used, cross, opposite, expected):
+    assert pc.choose_verifier(seats, raisers, used, cross_family=cross, opposite_of=opposite) == expected
+
+
+def vote(**fields):
+    return {"claim_id": "C01", "verdict": "introduced", "severity": "S1", "trigger": "a.py:7",
+            "base": "base a.py:7", "checked": ["a.py"], "refutation": "", **fields}
+
+
+@pytest.mark.parametrize("field", list(vote()))
+def test_missing_vote_fields_do_not_uphold(field):
+    raw = vote()
+    del raw[field]
+    with pytest.raises(ValueError, match=field):
+        pc.validate_vote("C01", raw, compare_base=True)
+
+
+@pytest.mark.parametrize("fields,reason", [
+    ({"claim_id": "C02"}, "claim_id"), ({"verdict": "contested"}, "verdict"),
+    ({"verdict": []}, "verdict"), ({"severity": "S9"}, "severity"),
+    ({"severity": "none"}, "severity"), ({"trigger": "  "}, "trigger"),
+    ({"base": ""}, "base"), ({"refutation": None}, "refutation"),
+    ({"checked": "a.py"}, "checked"), ({"checked": [1]}, "checked"),
+    ({"checked": []}, "checked"), ({"checked": ["   "]}, "checked"),
+    ({"verdict": "pre-existing"}, "severity"), ({"verdict": "not-real"}, "refutation"),
+])
+def test_invalid_votes_do_not_uphold(fields, reason):
+    with pytest.raises(ValueError, match=reason):
+        pc.validate_vote("C01", vote(**fields), compare_base=True)
+
+
+@pytest.mark.parametrize("verdict", ["introduced", "pre-existing"])
+def test_no_positive_verdict_without_comparison(verdict):
+    with pytest.raises(ValueError, match="compare_base"):
+        pc.validate_vote("C01", vote(verdict=verdict, severity="S2"), compare_base=False)
+
+
+def test_vote_validation_accepts_only_evidence_presence_contract():
+    for raw in (vote(), vote(verdict="pre-existing", severity="S2"),
+                vote(verdict="not-real", refutation="not reachable", checked=[], base="", trigger=""),
+                vote(verdict="unproven", checked=[], base="", trigger="")):
+        assert pc.validate_vote("C01", raw, compare_base=True) == raw
+        if raw["verdict"] in ("not-real", "unproven"):
+            assert pc.validate_vote("C01", raw, compare_base=False) == raw
+
+
+@pytest.mark.parametrize("first", [None, vote(severity="S2"), vote(severity="S3"),
+    vote(verdict="pre-existing", severity="S2"), vote(verdict="not-real", refutation="x"),
+    vote(verdict="unproven")])
+def test_no_escalation_for_other_first_slot_outcomes(first):
+    cfg = pc.verify_config({"verify": {}}, "lite", "pr")
+    assert pc.required_votes(cfg, first) == 1
+
+
+def test_escalation_total_never_decreases_baseline():
+    assert pc.required_votes(pc.verify_config({"verify": {}}, "lite", "pr"), vote()) == 2
+    assert pc.required_votes(pc.verify_config({"verify": {}}, "full", "pr"), vote()) == 2
+    assert pc.required_votes({"per_claim": 4, "escalate_to": 2, "escalate": ["S1"]}, vote()) == 4
+
+
+@pytest.mark.parametrize("votes,required,expected", [
+    ([], 1, ("unproven", "none")), ([None, vote()], 2, ("unproven", "none")),
+    ([vote(), vote(severity="S3")], 2, ("introduced", "S3")),
+    ([vote(verdict="pre-existing", severity=s) for s in ("S2", "none")], 2, ("pre-existing", "none")),
+    ([vote(), vote(verdict="unproven"), None], 3, ("contested", "none")),
+    ([vote(verdict="not-real", refutation="no trigger")] * 2, 2, ("not-real", "none")),
+    ([vote(verdict="unproven")], 1, ("unproven", "none")),
+])
+def test_aggregate_votes(votes, required, expected):
+    assert pc.aggregate_votes(votes, required) == expected
+
+
+def persist(vdir, merge, verdicts):
+    (vdir / "state.json").write_text(json.dumps({"format": "claim-v1"}))
+    (vdir / "merge.json").write_text(json.dumps(merge))
+    (vdir / "verdicts.jsonl").write_text("".join(json.dumps(v) + "\n" for v in verdicts))
+
+
+def disk_fixture(count=3):
+    rows = pc.snapshot_rows([row()] * count, [])
+    claims, notes = pc.merge_claims(rows, {"claims": []})
+    merge = {"format": "claim-v1", "rows": rows, "claims": claims, "notes": notes}
+    verdicts = [dict(deepcopy(c), format="claim-v1", votes=[], severity="none", raised_severity="S2",
+                     verdict="unproven", sources=["a"], raised_by=["a"], family_overlap=False)
+                for c in claims]
+    return merge, verdicts
+
+
+@pytest.mark.parametrize("count", [0, 101])
+def test_disk_reader_accepts_empty_and_returns_numeric_order_with_raw_rows(tmp_path, count):
+    merge, verdicts = disk_fixture(count)
+    persist(tmp_path, merge, list(reversed(verdicts)))
+    assert pc.load_claim_rows(tmp_path) == (verdicts, {r["row_id"]: r for r in merge["rows"]})
+
+
+@pytest.mark.parametrize("key,change,reason", [
+    ("rows", lambda rows: rows.pop(0), "unknown member"),
+    ("rows", lambda rows: rows.append(rows[0]), "duplicate row_id"),
+    ("claims", lambda claims: claims.pop(0), "missing from claims"),
+    ("claims", lambda claims: claims.append(claims[0]), "duplicate claim id"),
+    ("claims", lambda claims: claims[1].update(members=["R000002", "R000001"]), "duplicate membership"),
+    ("claims", lambda claims: claims[1].update(representative="R000001"), "representative"),
+    ("verdicts", lambda verdicts: verdicts.pop(0), "missing verdicts"),
+    ("verdicts", lambda verdicts: verdicts.append(verdicts[0]), "duplicate verdict"),
+    ("verdicts", lambda verdicts: verdicts[1].update(members=["R000001"]), "members does not match"),
+    ("verdicts", lambda verdicts: verdicts[1].update(representative="R000001"), "representative does not match"),
+    ("verdicts", lambda verdicts: verdicts[1].update(line=True), "line does not match"),
+    ("verdicts", lambda verdicts: verdicts[1].update(verdict="holds"), "invalid verdict"),
+    ("verdicts", lambda verdicts: verdicts[1].update(severity="major"), "invalid severity"),
+    ("verdicts", lambda verdicts: verdicts[1].update(raised_severity="major"), "invalid raised_severity"),
+])
+def test_disk_reader_rejects_corrupt_relationships_or_enums(tmp_path, key, change, reason):
+    merge, verdicts = disk_fixture()
+    change(verdicts if key == "verdicts" else merge[key])
+    persist(tmp_path, merge, verdicts)
+    filename = "verdicts.jsonl" if key == "verdicts" else "merge.json"
+    with pytest.raises(ValueError, match=re.escape(filename) + ".*" + reason):
+        pc.load_claim_rows(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["state.json", "merge.json", "verdicts.jsonl"])
+@pytest.mark.parametrize("replacement,line", [("[]", ""), ("not-json", ":1")])
+def test_disk_reader_rejects_replaced_json(tmp_path, name, replacement, line):
+    persist(tmp_path, *disk_fixture())
+    (tmp_path / name).write_text(replacement)
+    with pytest.raises(ValueError, match=re.escape(name + line)):
+        pc.load_claim_rows(tmp_path)
