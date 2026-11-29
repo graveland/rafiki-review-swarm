@@ -34,7 +34,7 @@ import os
 from pathlib import Path
 import re
 
-from . import pr_claims
+from . import pr_claims, pr_verify
 from .common import Fail
 from .runs import Home
 
@@ -466,7 +466,7 @@ def questions_section(rows):
     return lines
 
 
-def prior_section(rows):
+def prior_section(rows, *, display=None):
     """The delta panel's re-judgement of each prior finding: fixed, not-fixed or
     incomplete, with its reason."""
     lines = ["## Prior findings", ""]
@@ -474,8 +474,12 @@ def prior_section(rows):
         lines += ["(none)", ""]
         return lines
     for p in sorted(rows, key=lambda r: (str(r.get("id") or ""), str(r.get("raised_by") or ""))):
-        lines.append(f"- `{p.get('id') or '?'}`: {p.get('status') or '?'}"
-                     f" - {str(p.get('reason') or '').strip()} (raised by {p.get('raised_by') or '?'})")
+        key, status, reason, raiser = (p.get("id") or "?", p.get("status") or "?",
+                                       str(p.get("reason") or "").strip(), p.get("raised_by") or "?")
+        if display is None:
+            lines.append(f"- `{key}`: {status} - {reason} (raised by {raiser})")
+        else:
+            lines.append(f"- {display(key)}: {display(status)} - {display(reason)} (raised by {display(raiser)})")
     lines.append("")
     return lines
 
@@ -759,8 +763,11 @@ def claim_vote_lines(votes):
                            ("refutation", "Refutation"), ("error", "Error")):
             if vote.get(key):
                 lines.append(f"  - {label}: {report_text(vote[key])}")
-        for item in vote.get("checked") or []:
-            lines.append(f"  - Checked: {report_text(item)}")
+        checked = vote.get("checked")
+        if isinstance(checked, list):
+            lines.extend(f"  - Checked: {report_text(item)}" for item in checked)
+        elif checked is not None:
+            lines.append(f"  - Invalid checked field (expected a list): {report_text(checked)}")
     return lines
 
 
@@ -772,11 +779,20 @@ def claim_provenance(row, ballot):
         notes.append("same-family")
     if row["family_fallback"]:
         notes.append("family fallback")
-    if (not sources or not families or any(not fs or "unknown" in fs for fs in families.values())
-            or any(not isinstance(v, dict) or v.get("family") in (None, "", "unknown") for v in row["votes"])):
-        notes.append("unknown provenance")
+    if (not sources or not families or "" in families or not set(row["raised_by"]).issubset(families)
+            or any(not fs or "unknown" in fs for fs in families.values())):
+        notes.append("unknown source provenance")
     return (f"{', '.join(map(report_text, sources)) or '(unknown)'}"
             + (f" ({'; '.join(notes)})" if notes else ""))
+
+
+def claim_details(row, raw_by_id):
+    representative = row["representative"]
+    return [f"- Mechanism: {report_text(row['mechanism'])}",
+            f"- Consequence: {report_text(row['consequence'])}",
+            f"- Strongest row: `{representative}` at {claim_location(raw_by_id[representative])}",
+            f"- Claim location: {claim_location(row)}",
+            f"- Members: {', '.join(row['members'])}"]
 
 
 def canonical_claim_block(row, raw_by_id, ballot):
@@ -789,16 +805,11 @@ def canonical_claim_block(row, raw_by_id, ballot):
         evidence = report_text(refutation) if refutation else "Refuting line not recorded"
         return [f"- `{claim_id}` {title}: {evidence} (details in appendix)"]
 
-    representative = row["representative"]
     lines = [f"### {claim_id}: {title}", "", f"- Verified severity: {row['severity']}"]
     if row["severity"] != row["raised_severity"]:
         lines.append(f"- Raised severity: {row['raised_severity']}")
-    lines += [f"- Mechanism: {report_text(row['mechanism'])}",
-              f"- Consequence: {report_text(row['consequence'])}",
-              f"- Strongest row: `{representative}` at {claim_location(raw_by_id[representative])}",
-              f"- Claim location: {claim_location(row)}",
-              f"- Members: {', '.join(row['members'])}",
-              f"- Distinct sources: {claim_provenance(row, ballot)}"]
+    lines += claim_details(row, raw_by_id)
+    lines.append(f"- Distinct sources: {claim_provenance(row, ballot)}")
     lines += claim_vote_lines(votes)
     return lines + [""]
 
@@ -821,6 +832,7 @@ def raw_appendix(rows, raw_by_id, ballots):
         if row["verdict"] == "not-real":
             lines += [f"### {claim_id}: verification details", "",
                       f"- Verified severity: {row['severity']}; raised severity: {row['raised_severity']}",
+                      *claim_details(row, raw_by_id),
                       f"- Distinct sources: {claim_provenance(row, ballots.get(claim_id, {}))}",
                       *claim_vote_lines(row["votes"]), ""]
         for row_id in sorted(row["members"]):
@@ -838,6 +850,16 @@ def checklist_diagnostics(radir, vdir):
     lines = ["## Checklist diagnostics", ""]
     if not checklist and not checks:
         return lines + ["(none)", ""]
+    claimed = sum(pr_verify.claim_answer(record.get("answer"))[0] == "claim" for record in checklist)
+    outcomes = [record.get("verdict") for record in checks]
+    known = ("holds", "refuted", "incomplete")
+    counts = [f"{outcomes.count(outcome)} {outcome}" for outcome in known]
+    if unknown := sum(outcome not in known for outcome in outcomes):
+        counts.append(f"{unknown} unknown outcome")
+    claim_count = plural(claimed, "checklist claim", "checklist claims")
+    lines += [f"Review answers: {len(checklist)} ({claim_count}).",
+              f"Verification records: {len(checks)} ({'; '.join(counts)}).",
+              f"Checklist claims without a verification record: {max(0, claimed - len(checks))}.", ""]
     for label, records in (("Review answers", checklist), ("Verification outcomes", checks)):
         if records:
             lines += [f"### {label}", ""]
@@ -845,6 +867,26 @@ def checklist_diagnostics(radir, vdir):
                 # The appendix already carries the synthesized finding occurrences.
                 lines += json_block({k: v for k, v in record.items() if k != "findings"})
     return lines
+
+
+def claim_friction(rdir, radir, vdir):
+    """Keep run-level notes and notes from the selected review and verify attempts."""
+    selected = {"review": radir, "lite": radir, "verify-pr": vdir}
+    entries = read_jsonl(rdir / "friction.jsonl", "friction")
+    kept = []
+    for entry in entries:
+        stage, attempt = str(entry.get("stage")), entry.get("attempt")
+        if stage in selected:
+            directory = selected[stage]
+            if directory is not None and attempt == directory.name:
+                # Availability weakening is not necessarily overlap with a source.
+                if (stage == "verify-pr" and entry.get("kind") == "same-family"
+                        and str(entry.get("note")).endswith(": availability weakened family separation")):
+                    entry = {**entry, "kind": "family-fallback"}
+                kept.append(entry)
+        elif not attempt:
+            kept.append(entry)
+    return kept
 
 
 def claim_report(rdir, run, vdir, vstate):
@@ -857,14 +899,15 @@ def claim_report(rdir, run, vdir, vstate):
     ballots = vstate.get("ballots") or {}
     mode = str(run.get("mode") or "")
     by_verdict = {verdict: [] for verdict, _ in CLAIM_SECTIONS}
-    for row in sorted(rows, key=lambda r: (severity_rank(r["severity"]), r["file"], r["line"], r["id"])):
+    for row in sorted(rows, key=lambda r: (severity_rank(r["severity"]), r["file"], r["line"],
+                                           pr_claims._claim_order(r), r["id"])):
         by_verdict[row["verdict"]].append(row)
     introduced = by_verdict["introduced"]
     high = sum(row["severity"] in ("S1", "S2") for row in introduced)
     lines = [f"# Review: {report_text(project_name(run))} {report_text(mode)} {report_text(target_label(run))}",
-             "", f"**{plural(high, 'introduced S1+S2 claim', 'introduced S1+S2 claims')}**.", "",
-             f"Run `{report_text(run.get('run_id') or rdir.name)}`, "
+             "", f"Run {report_text(run.get('run_id') or rdir.name)}, "
              f"review/{radir.name if radir else '?'} and verify/{vdir.name}.", "",
+             f"**{plural(high, 'introduced S1+S2 claim', 'introduced S1+S2 claims')}**.", "",
              "; ".join(f"{len(by_verdict[verdict])} {verdict}" for verdict, _ in CLAIM_SECTIONS) + ".", "",
              "Forked reviewers share one source (`lite-fork`). Pre-existing claims are not charged to the PR.", ""]
     for verdict, title in CLAIM_SECTIONS:
@@ -879,9 +922,9 @@ def claim_report(rdir, run, vdir, vstate):
     if mode == "design":
         lines += questions_section(read_jsonl(radir / "questions.jsonl", "questions") if radir else [])
     if mode == "delta":
-        lines += prior_section(read_jsonl(radir / "prior.jsonl", "prior") if radir else [])
+        lines += prior_section(read_jsonl(radir / "prior.jsonl", "prior") if radir else [], display=report_text)
     lines += claim_triage([row for verdict, _ in CLAIM_SECTIONS for row in by_verdict[verdict]], vdir.name)
-    lines += process_section(read_jsonl(rdir / "friction.jsonl", "friction"), display=report_text)
+    lines += process_section(claim_friction(rdir, radir, vdir), display=report_text)
     review_manifest = radir / "manifest.json" if radir else None
     kinds = seat_kinds(rdir, review_manifest if review_manifest and review_manifest.exists() else None)
     kinds.update({name: spec["kind"] for name, spec in seats.items() if spec.get("kind")})

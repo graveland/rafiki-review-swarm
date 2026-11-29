@@ -7,6 +7,7 @@ import pytest
 
 from review_swarm import pr_claims, pr_report
 from review_swarm.common import Fail
+from tests import test_claim_stage as driver
 from tests.test_pr_report import make_run, section, wrj
 
 
@@ -63,6 +64,15 @@ def attempt(tmp_path, *, empty=False):
     radir.mkdir()
     wrj(radir / "checklist.jsonl", [{"lens": "selected-lens", "answer": "nothing", "reason": "selected reason"}])
     wrj(radir / "prior.jsonl", [{"id": "old-finding", "status": "fixed", "reason": "selected prior"}])
+    wrj(rdir / "friction.jsonl", [
+        {"kind": "packet", "stage": "gather", "note": "shared packet note"},
+        {"kind": "review", "stage": "lite", "attempt": "02", "note": "selected panel note"},
+        {"kind": "parse-error", "stage": "verify-pr", "attempt": "02", "note": "selected verifier note"},
+        {"kind": "same-family", "stage": "verify-pr", "attempt": "02",
+         "note": "C01: availability weakened family separation"},
+        {"kind": "merge-fallback", "stage": "verify-pr", "attempt": "01", "note": "STALE VERIFY"},
+        {"kind": "review", "stage": "review", "attempt": "03", "note": "STALE REVIEW"},
+    ])
     stale_review = rdir / "review" / "03"
     wrj(stale_review / "checklist.jsonl", [{"lens": "STALE CHECKLIST"}])
     wrj(stale_review / "prior.jsonl", [{"reason": "STALE PRIOR"}])
@@ -90,11 +100,12 @@ def attempt(tmp_path, *, empty=False):
     claims = [group("C01", [a, b, c], c, fallback=False), group("C02", [d], fallback=False),
               group("C03", [e], fallback=False), group("C04", [f], fallback=False),
               group("C05", [g], fallback=True), group("C06", [h], fallback=False)]
+    claims[5].update(mechanism="merge-only mechanism", consequence="merge-only consequence", line=14)
     verdicts = [verdict(claims[0], "introduced", "S2", "S1", [positive("S2")],
                         sources=("lite-fork", "independent"), raised_by=("fork-a", "fork-b", "independent"),
                         same_family=True, family_fallback=True),
                 verdict(claims[1], "introduced", "S3", "S3", [positive("S3")]),
-                verdict(claims[2], "contested", "none", "S2", [positive("S2"),
+                verdict(claims[2], "contested", "none", "S2", [dict(positive("S2"), checked="malformed"),
                         vote("not-real", "none", seat="check-b", family="openai",
                              refutation="tree/src/a.go:12 rejects it"),
                         vote(None, None, seat="untracked-check", family="unknown", error="invalid reply")],
@@ -133,19 +144,28 @@ def test_claim_report_sections_headline_votes_and_provenance(tmp_path):
     assert "Head / trigger: tree/src/a.go:7" in introduced and "Base: base" in introduced
     contested = section(text, "Contested")
     for fragment in ("introduced; severity: S2", "not-real; severity: none", "tree/src/a.go:12 rejects it",
-                     "invalid reply", "no verdict", "unknown provenance"):
+                     "invalid reply", "no verdict", "family: unknown", "unknown source provenance"):
         assert fragment in contested
+    assert "Invalid checked field (expected a list): malformed" in contested
+    assert "- Checked: m" not in contested
     assert "(unlocated)" in section(text, "Unproven")
     negative = section(text, "Not real")
     assert "`C06`" in negative and "tree/src/a.go:10 prevents the result" in negative
     assert "additional negative detail" not in negative
     assert "additional negative detail" in section(text, "Appendix: raw rows")
-    assert "second refuting line" in section(text, "Appendix: raw rows")
+    appendix = section(text, "Appendix: raw rows")
+    assert "second refuting line" in appendix
+    for detail in ("Mechanism: merge-only mechanism", "Consequence: merge-only consequence",
+                   "Claim location: src/a.go:14", "Members: R000008"):
+        assert detail in appendix and detail not in negative
     checklist = section(text, "Checklist diagnostics")
     assert "selected reason" in checklist and "refuted" in checklist and '"findings"' not in checklist
     assert "selected prior" in section(text, "Prior findings")
     assert "STALE" not in text and "foo:9" not in text
-    assert "parse-error" in section(text, "Process")
+    process = section(text, "Process")
+    assert "parse-error" in process
+    assert "### family-fallback" in process and "### same-family" not in process
+    assert all(note in process for note in ("shared packet note", "selected panel note", "selected verifier note"))
     cost = section(text, "Cost")
     assert "| check-a | 1 | 123 | 45 | 0 |" in cost
     assert "anthropic/sonnet" in cost and "review-pr:verify-3" not in cost
@@ -207,3 +227,88 @@ def test_claim_report_refuses_inside_run_and_leaves_run_unchanged(tmp_path):
     assert not (rdir / "subdir").exists()
     pr_report.write_report(rdir, tmp_path / "report.md")
     assert snapshot() == before
+
+
+def test_claim_delta_prior_is_one_safe_line_per_answer(tmp_path):
+    rdir, _, _ = attempt(tmp_path, empty=True)
+    wrj(rdir / "review/02/prior.jsonl", [{
+        "id": "old`id\n## Injected id",
+        "status": "fixed\r## Injected status",
+        "reason": "reason\u2028## Triage\n| injected |",
+        "raised_by": "raiser\x85## Injected raiser",
+    }])
+    text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
+    prior, = section(text, "Prior findings").strip().splitlines()
+    assert prior == ("- old&#96;id / &#35;&#35; Injected id: fixed / &#35;&#35; Injected status - "
+                     "reason / &#35;&#35; Triage / &#124; injected &#124; "
+                     "(raised by raiser / &#35;&#35; Injected raiser)")
+    assert text.count("\n## Triage\n") == 1
+
+
+def test_claim_report_orders_tied_claim_ids_numerically(tmp_path):
+    rdir, vdir, _ = attempt(tmp_path, empty=True)
+    raw = pr_claims.snapshot_rows([candidate(str(i), f"issue {i}", "S2", "independent")
+                                  for i in (100, 11, 99)], [])
+    groups = [group(f"C{i}", [row], fallback=False) for i, row in zip((100, 11, 99), raw)]
+    dump(vdir / "merge.json", {"format": pr_claims.FORMAT, "rows": raw, "claims": groups, "notes": []})
+    wrj(vdir / "verdicts.jsonl", [verdict(c, "introduced", "S2", "S2", [positive("S2")]) for c in groups])
+    text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
+    assert re.findall(r"^### (C\d+):", section(text, "Introduced"), re.M) == ["C11", "C99", "C100"]
+    assert re.findall(r"`verify/02/(C\d+)`", section(text, "Triage")) == ["C11", "C99", "C100"]
+
+
+def test_checklist_diagnostics_distinguish_incomplete_and_unchecked(tmp_path):
+    rdir, vdir, _ = attempt(tmp_path, empty=True)
+    wrj(rdir / "review/02/checklist.jsonl", [{"answer": "nothing"}] * 4 + [{"answer": "findings"}])
+    wrj(vdir / "claims.jsonl", [{"verdict": outcome} for outcome in ("holds", "refuted", "incomplete")])
+    text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
+    checklist = section(text, "Checklist diagnostics")
+    assert "Review answers: 5 (4 checklist claims)." in checklist
+    assert "Verification records: 3 (1 holds; 1 refuted; 1 incomplete)." in checklist
+    assert "Checklist claims without a verification record: 1." in checklist
+    assert "**0 introduced S1+S2 claims**" in text
+
+
+def test_claim_report_reads_fake_driver_output(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    source = driver.PANEL[0]
+    originals = [driver.cand("with-source", "known source", raised_by=source),
+                 driver.cand("without-source", "anonymous occurrence", raised_by="")]
+    _, rdir, run, project = driver.setup_case(tmp_path, fake, originals, [driver.CLAIM],
+                                             policy={"per_claim": 3}, verify_claims=True)
+    dump(rdir / "packet/manifest.json", {"seats": {source: driver.OPENAI,
+                                                   driver.CLAIM["raised_by"]: driver.OPENAI}})
+    known = driver.group(1, "R000001")
+    anonymous = dict(driver.group(2, "R000002"), file="src/bar.go", line=12,
+                     mechanism="canonical merge mechanism", consequence="canonical merge consequence")
+
+    def reply(key, _):
+        if key == "merge":
+            return {"claims": [known, anonymous]}
+        if key.startswith("checklist"):
+            return {"holds": True, "reasoning": "Checklist reasoning survived"}
+        claim = key.split("-")[1].upper()
+        return driver.vote(claim, verdict="not-real", severity="none")
+
+    driver.respond(fake, monkeypatch, reply)
+    vdir, _ = driver.shared(fake, rdir, run, project)
+    [_, anonymous_row], raw = pr_claims.load_claim_rows(vdir)
+    state = driver.read(vdir / "state.json")
+    assert state["ballots"]["C01"]["sources"] == {source: ["openai"]}
+    assert state["ballots"]["C02"]["sources"] == {"": ["unknown"]}
+    assert (anonymous_row["file"], anonymous_row["line"]) == ("src/foo.go", 10)
+    text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
+    appendix = section(text, "Appendix: raw rows")
+    known_details, anonymous_details = section(text, "Unproven").split("### C02:")
+    assert "Distinct sources: lite-fork (same-family)" in known_details
+    assert "family: openai; same-family" in known_details
+    assert "family: unknown): no verdict &#40;missing vote&#41;" in known_details
+    assert "unknown source provenance" not in known_details
+    assert "unknown source provenance" in anonymous_details
+    assert "Checklist reasoning survived" in section(text, "Checklist diagnostics")
+    assert "Verification records: 1 (1 holds; 0 refuted; 0 incomplete)." in section(text, "Checklist diagnostics")
+    assert "verifier-shortfall" in section(text, "Process")
+    for detail in ("canonical merge mechanism", "canonical merge consequence", "Claim location: src/foo.go:10"):
+        assert detail in anonymous_details
+    recovered = [json.loads(block) for block in re.findall(r"^```json\n(.*?)\n```$", appendix, re.M | re.S)]
+    assert recovered == list(raw.values())

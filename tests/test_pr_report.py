@@ -562,16 +562,20 @@ def test_a_design_run_renders_its_questions(tmp_path):
     assert text.splitlines()[0] == "# Review: demo design (no doc)"
 
 
-def test_a_delta_run_renders_the_prior_re_judgements(tmp_path):
+@pytest.mark.parametrize("stage", ["full", "lite"])
+def test_a_legacy_delta_run_preserves_the_prior_re_judgements(tmp_path, stage):
     _home, rdir = make_run(tmp_path, mode="delta")
+    if stage == "lite":
+        state_file = rdir / "verify/01/state.json"
+        state_file.write_text(json.dumps(dict(json.loads(state_file.read_text()), stage="lite")))
     wrj(rdir / "review" / "01" / "prior.jsonl",
-        [{"id": M1, "status": "fixed", "reason": "the Close is now deferred",
+        [{"id": M1, "status": "fixed", "reason": "  the `Close` is now deferred | guarded  ",
           "raised_by": "review-pr:panel-3"}])
     out = tmp_path / "report.md"
     pr_report.write_report(rdir, out)
     text = out.read_text()
     body = section(text, "Prior findings")
-    assert f"- `{M1}`: fixed - the Close is now deferred (raised by review-pr:panel-3)" in body
+    assert body.strip() == f"- `{M1}`: fixed - the `Close` is now deferred | guarded (raised by review-pr:panel-3)"
     assert "## Questions" not in text
 
 
