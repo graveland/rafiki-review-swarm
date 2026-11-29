@@ -65,13 +65,17 @@ def attempt(tmp_path, *, empty=False):
     wrj(radir / "checklist.jsonl", [{"lens": "selected-lens", "answer": "nothing", "reason": "selected reason"}])
     wrj(radir / "prior.jsonl", [{"id": "old-finding", "status": "fixed", "reason": "selected prior"}])
     wrj(rdir / "friction.jsonl", [
+        {"kind": "run-level", "note": "untagged run note"},
         {"kind": "packet", "stage": "gather", "note": "shared packet note"},
+        {"kind": "context-window", "stage": "lite", "note": "lite pre-attempt seat policy"},
+        {"kind": "preflight", "stage": "verify-pr", "note": "verify pre-attempt note"},
         {"kind": "review", "stage": "lite", "attempt": "02", "note": "selected panel note"},
         {"kind": "parse-error", "stage": "verify-pr", "attempt": "02", "note": "selected verifier note"},
         {"kind": "same-family", "stage": "verify-pr", "attempt": "02",
          "note": "C01: availability weakened family separation"},
         {"kind": "merge-fallback", "stage": "verify-pr", "attempt": "01", "note": "STALE VERIFY"},
         {"kind": "review", "stage": "review", "attempt": "03", "note": "STALE REVIEW"},
+        {"kind": "packet", "stage": "gather", "attempt": "02", "note": "UNSELECTED STAGE"},
     ])
     stale_review = rdir / "review" / "03"
     wrj(stale_review / "checklist.jsonl", [{"lens": "STALE CHECKLIST"}])
@@ -165,7 +169,10 @@ def test_claim_report_sections_headline_votes_and_provenance(tmp_path):
     process = section(text, "Process")
     assert "parse-error" in process
     assert "### family-fallback" in process and "### same-family" not in process
-    assert all(note in process for note in ("shared packet note", "selected panel note", "selected verifier note"))
+    for note in ("untagged run note", "shared packet note", "lite pre-attempt seat policy",
+                 "verify pre-attempt note", "selected panel note", "selected verifier note"):
+        assert note in process
+    assert "UNSELECTED STAGE" not in process
     cost = section(text, "Cost")
     assert "| check-a | 1 | 123 | 45 | 0 |" in cost
     assert "anthropic/sonnet" in cost and "review-pr:verify-3" not in cost

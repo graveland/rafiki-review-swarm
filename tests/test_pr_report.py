@@ -433,6 +433,23 @@ def test_process_groups_friction_by_kind_then_seat(tmp_path):
     assert "- (stage): src/c.go:0 ddd: 0 verifier seat(s)" in body
 
 
+@pytest.mark.parametrize("stage", ["full", "lite"])
+def test_legacy_process_keeps_friction_from_all_attempts(tmp_path, stage):
+    _, rdir = make_run(tmp_path, friction=[
+        {"kind": "context-window", "stage": "lite", "note": "pre-attempt `seat` | policy"},
+        {"kind": "context-window", "stage": "lite", "attempt": "02", "note": "other review attempt"},
+        {"kind": "same-family", "stage": "verify-pr", "attempt": "02",
+         "note": "C01: availability weakened family separation"},
+    ])
+    state_file = rdir / "verify/01/state.json"
+    state_file.write_text(json.dumps(dict(json.loads(state_file.read_text()), stage=stage)))
+    text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
+    assert section(text, "Process").strip() == (
+        "### context-window\n\n- (stage): other review attempt\n- (stage): pre-attempt `seat` | policy\n\n"
+        "### same-family\n\n- (stage): C01: availability weakened family separation"
+    )
+
+
 def test_cost_splits_fundi_dollars_from_claude_tokens(tmp_path):
     _, text = render(tmp_path)
     body = section(text, "Cost")

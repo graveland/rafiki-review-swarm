@@ -876,16 +876,18 @@ def claim_friction(rdir, radir, vdir):
     kept = []
     for entry in entries:
         stage, attempt = str(entry.get("stage")), entry.get("attempt")
-        if stage in selected:
-            directory = selected[stage]
-            if directory is not None and attempt == directory.name:
-                # Availability weakening is not necessarily overlap with a source.
-                if (stage == "verify-pr" and entry.get("kind") == "same-family"
-                        and str(entry.get("note")).endswith(": availability weakened family separation")):
-                    entry = {**entry, "kind": "family-fallback"}
-                kept.append(entry)
-        elif not attempt:
+        if not attempt:
+            # A stage can log diagnostics before it assigns an attempt.
             kept.append(entry)
+            continue
+        directory = selected.get(stage)
+        if directory is None or attempt != directory.name:
+            continue
+        # Availability weakening is not necessarily overlap with a source.
+        if (stage == "verify-pr" and entry.get("kind") == "same-family"
+                and str(entry.get("note")).endswith(": availability weakened family separation")):
+            entry = {**entry, "kind": "family-fallback"}
+        kept.append(entry)
     return kept
 
 
