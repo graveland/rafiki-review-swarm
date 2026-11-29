@@ -1033,6 +1033,72 @@ def test_present_gold_expected_verdict_requires_an_exact_label(tmp_path, grade, 
     assert not (rdir / "grades.jsonl").exists()
 
 
+@pytest.mark.parametrize("field, value", [
+    ("grade", "Wrong"), ("grade", "Real"),
+    ("expected_verdict", "Introduced"), ("expected_verdict", " introduced "),
+] + [(field, value) for field in ("grade", "expected_verdict")
+     for value in (" ", "unknown", False, 0, 1.5, [], {})])
+@pytest.mark.parametrize("record_attempt", ["01", "00"])
+def test_invalid_claim_annotation_fails_grade_and_compare(tmp_path, field, value, record_attempt):
+    home = make_home(tmp_path, [gold_entry("known")])
+    run_id = "20260101-000001"
+    key = f"verify/{record_attempt}/C01"
+    rdir = make_run(home, run_id, grades=[{"issue": "pkg/a.go:3"}, {"issue": key, field: value}])
+    write_claim_attempt(rdir / "verify/01", [
+        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "a title")]),
+    ])
+    sheet = rdir / "grades.jsonl"
+    before = sheet.read_bytes()
+    # Claim workflows validate the whole sheet, even records from attempts
+    # they are not comparing or regenerating. No artifact for 00 is needed.
+    for read in (lambda: one_row(home, run_id),
+                 lambda: analysis.grade(home, SimpleNamespace(run=run_id, verify="01"))):
+        with pytest.raises(Fail) as error:
+            read()
+        assert str(error.value).startswith(f"{sheet}:2: {key!r}: {field} ")
+        assert f"got {value!r}" in str(error.value)
+        assert sheet.read_bytes() == before
+        assert not (rdir / "grades.md").exists()
+
+
+@pytest.mark.parametrize("fields, rejected", [
+    ({}, False),
+    ({"grade": None, "expected_verdict": None}, False),
+    ({"grade": "", "expected_verdict": ""}, False),
+    ({"grade": "real"}, False), ({"grade": "mixed"}, False),
+    ({"grade": "nit"}, True), ({"grade": "wrong"}, True),
+    ({"expected_verdict": "introduced"}, False),
+    ({"expected_verdict": "pre-existing"}, True),
+    ({"expected_verdict": "not-real"}, True),
+    ({"expected_verdict": "unproven"}, True),
+    ({"expected_verdict": "contested"}, True),
+])
+def test_valid_claim_annotations_keep_semantics_and_values(tmp_path, fields, rejected):
+    home = make_home(tmp_path, [dict(gold_entry("known"), case="A")])
+    run_id = "20260101-000001"
+    key = "verify/01/C01"
+    # Non-claim records keep their historical fields without enum validation.
+    other = [{"issue": "pkg/a.go:3", "grade": "Wrong", "expected_verdict": []},
+             {"issue": "verify/01/gold/case/A", "grade": "Wrong", "expected_verdict": []}]
+    human = {"issue": key, "note": "Keep this", **fields}
+    rdir = make_run(home, run_id, grades=[human, *other])
+    write_claim_attempt(rdir / "verify/01", [
+        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "a title")]),
+    ])
+    row = one_row(home, run_id)
+    assert row["alignment_suggestions"]["C01"]["rejected"] is rejected
+    assert row["precision"] == (0.0 if rejected else 1.0)
+    assert row["recall"] == row["classification_accuracy"] == (None if rejected else 1.0)
+
+    analysis.grade(home, SimpleNamespace(run=run_id, verify="01"))
+    saved = {g["issue"]: g for g in analysis.sheet_records(rdir)}
+    for record in (human, *other):
+        assert {k: saved[record["issue"]][k] for k in record} == record
+    if "expected_verdict" not in fields:
+        assert "expected_verdict" not in saved[key]
+    assert one_row(home, run_id) == row
+
+
 @pytest.mark.parametrize("value", ["Missing", "absent", True, None, 0])
 def test_invalid_alignment_review_fails_grade_and_compare(tmp_path, value):
     home = make_home(tmp_path, [dict(gold_entry("known"), case="A")])

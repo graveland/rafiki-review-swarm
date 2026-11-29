@@ -310,6 +310,8 @@ def compare(rk, home, args):
 # holds distinct issues of which at least one is real, which is what `real` means
 # here; `nit` and `wrong` are not.
 REAL_GRADES = ("real", "mixed")
+CLAIM_GRADES = (*REAL_GRADES, "nit", "wrong")
+CLAIM_VERDICTS = (*pr_claims.VOTE_VERDICTS, "contested")
 
 # The member verdicts that show an issue. A refuted or incomplete issue was not
 # shown, so it cannot match a gold bug: counting it would credit the run with a
@@ -499,11 +501,13 @@ def latest_verdicts(rdir):
 DISPOSITIONS = ("agree", "disagree", "need-info")
 
 
-def sheet_records(rdir, *, validate_alignment=False):
+def sheet_records(rdir, *, validate_claim_annotations=False):
     """Every record in the run's grading sheet, in file order. A sheet that
     exists but does not parse, or a line that is not an object, is a Fail naming
     it: the sheet is the human annotation a comparison and a delta both read, and
-    skipping a row would change precision or drop a disposition silently."""
+    skipping a row would change precision or drop a disposition silently.
+    Claim workflows validate annotations across the entire sheet, including
+    attempts other than the one being graded or compared."""
     gfile = rdir / "grades.jsonl"
     if not gfile.exists():
         return []
@@ -517,8 +521,16 @@ def sheet_records(rdir, *, validate_alignment=False):
             raise Fail(f"{gfile}:{n}: {e}") from e
         if not isinstance(g, dict):
             raise Fail(f"{gfile}:{n}: a grading sheet record must be an object, got {type(g).__name__}")
-        if validate_alignment and g.get("alignment_review", "") not in ("", "missing"):
-            raise Fail(f"{gfile}:{n}: {g.get('issue')!r}: alignment_review must be blank or 'missing'")
+        if validate_claim_annotations:
+            key = g.get("issue")
+            if g.get("alignment_review", "") not in ("", "missing"):
+                raise Fail(f"{gfile}:{n}: {key!r}: alignment_review must be blank or 'missing'")
+            if isinstance(key, str) and re.fullmatch(r"verify/\d+/C[0-9]+", key):
+                for field, allowed in (("grade", CLAIM_GRADES), ("expected_verdict", CLAIM_VERDICTS)):
+                    value = g.get(field)
+                    if value not in (None, "", *allowed):
+                        raise Fail(f"{gfile}:{n}: {key!r}: {field} must be null, empty, or one of "
+                                   f"{', '.join(allowed)}; got {value!r}")
         out.append(g)
     return out
 
@@ -719,7 +731,7 @@ def project_gold(home, rdir, run, *, require_slug=False):
     entries = gold_for_head(read_gold(pdir), run.get("head"))
     base = str(run.get("base") or "")
     entries = [e for e in entries if "base" not in e or (e["base"] and base.startswith(str(e["base"])))]
-    allowed = (*pr_claims.VOTE_VERDICTS, "contested")
+    allowed = CLAIM_VERDICTS
     for e in entries:
         if require_slug and (not isinstance(e.get("bug"), str) or not e["bug"].strip()):
             raise Fail(f"{pdir / 'gold'}: case {e.get('case')!r} needs a nonempty bug slug")
@@ -827,7 +839,7 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
     positives = {slug for slug, expected in expected_by_slug.items() if expected == {"introduced"}}
     legacy_negatives = {slug for slug, entries in by_slug.items() if any(
         "expected_verdict" not in e and e.get("grade") in ("wrong", "nit") for e in entries)}
-    counts = dict.fromkeys((*pr_claims.VOTE_VERDICTS, "contested"), 0)
+    counts = dict.fromkeys(CLAIM_VERDICTS, 0)
     matched, detected = set(), set()
     numerator = evidence = 0
     precision_measured = False
@@ -911,7 +923,7 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
 
 def grade_claims(home, rdir, run, attempts):
     _, gold = project_gold(home, rdir, run, require_slug=True)
-    records = {g["issue"]: g for g in sheet_records(rdir, validate_alignment=True)}
+    records = {g["issue"]: g for g in sheet_records(rdir, validate_claim_annotations=True)}
     lines = [f"# Grading sheet: run {run['run_id']}, verify {','.join(attempts)}", "",
              'Grade each claim once: set "grade" to real | nit | wrong | mixed in grades.jsonl.',
              'Dispositions are for triage only; "disagree" does not set a grade or change metrics.',
@@ -1030,7 +1042,7 @@ def compare_pr(home, runs) -> list[dict]:
                   "review": chain.get("review"), "friction": friction, "friction_untagged": friction_untagged,
                   **spend}
         if is_claim:
-            records = {g["issue"]: g for g in sheet_records(rdir, validate_alignment=True)}
+            records = {g["issue"]: g for g in sheet_records(rdir, validate_claim_annotations=True)}
             rows.append({**shared, "config": config_label(manifest or {}, vst),
                          **claim_comparison(attempt, vrows, raw, gold, records)})
             continue
