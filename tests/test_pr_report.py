@@ -320,6 +320,23 @@ def test_a_refuted_finding_is_not_shown(tmp_path):
     assert "src/d.go" not in text
 
 
+def test_old_lite_renders_refuted_rows_and_delivery_without_member_details(tmp_path):
+    verdict = {k: v for k, v in VERDICTS[-1].items() if k not in ("members", "votes")}
+    verdict["votes"] = [{k: v for k, v in vote.items() if k != "id"} for vote in VERDICTS[-1]["votes"]]
+    _, rdir = make_run(tmp_path, verdicts=[verdict])
+    (rdir / "verify" / "01" / "state.json").write_text(json.dumps({
+        "stage": "lite", "review": "01", "source": "review/01/candidates.jsonl",
+        "delivery": {"review-pr:finder": "fork"},
+    }))
+    out = pr_report.write_report(rdir, tmp_path / "report.md")
+    text = out.read_text()
+    assert "## Confirmed" in text and "## Introduced" not in text
+    refuted = section(text, "Refuted")
+    assert "refuted thing" in refuted and "the call is guarded" in refuted
+    assert "review-pr:finder (fork)" in refuted
+    assert "1 by forked seats only" in text
+
+
 # Ids for the mixed-verdict buckets: a bucket's own verdict is derived from its
 # members, so a member's verdict is not the bucket's and the report must not
 # confuse the two.

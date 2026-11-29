@@ -1,0 +1,209 @@
+"""Exercise claim report dispatch and rendering through on-disk attempts."""
+
+import json
+import re
+
+import pytest
+
+from review_swarm import pr_claims, pr_report
+from review_swarm.common import Fail
+from tests.test_pr_report import make_run, section, wrj
+
+
+SEATS = {
+    "fork-a": {"kind": "fundi", "model": "gpt/gpt-5", "family": "openai"},
+    "fork-b": {"kind": "fundi", "model": "gpt/gpt-5", "family": "openai"},
+    "independent": {"kind": "claude", "model": "anthropic/sonnet", "family": "anthropic"},
+    "check-a": {"kind": "claude", "model": "anthropic/sonnet", "family": "anthropic"},
+    "check-b": {"kind": "fundi", "model": "gptapi/gpt-5", "family": "openai"},
+}
+
+
+def dump(path, value):
+    path.write_text(json.dumps(value) + "\n")
+
+
+def candidate(id, title, severity, raised_by, *, file="src/a.go", line=7, **extra):
+    return dict(id=id, title=title, file=file, line=line, severity=severity, raised_by=raised_by,
+                claim=f"{title} mechanism", evidence=f"{title} original evidence", **extra)
+
+
+def group(id, members, representative=None, **extra):
+    raw = representative if representative is not None else members[0]
+    return dict(id=id, members=[r["row_id"] for r in members], representative=raw["row_id"],
+                title=raw["title"], mechanism=raw["claim"], consequence=f"{raw['title']} consequence",
+                file=raw["file"], line=raw["line"], **extra)
+
+
+def vote(verdict, severity, *, seat="check-a", family="anthropic", trigger="", base="",
+         refutation="", checked=(), error=None):
+    slot = dict(seat=seat, family=family, same_family=False, verdict=verdict)
+    if verdict is None:
+        return dict(slot, error=error)
+    return dict(slot, severity=severity, trigger=trigger, base=base, refutation=refutation, checked=list(checked))
+
+
+def verdict(claim, result, severity, raised, votes, *, sources=("independent",),
+            raised_by=("independent",), same_family=False, family_fallback=False):
+    slots = [dict(v, slot=i, claim=claim["id"]) for i, v in enumerate(votes, 1)]
+    return dict({k: v for k, v in claim.items() if k != "fallback"}, format=pr_claims.FORMAT,
+                verdict=result, severity=severity, raised_severity=raised, votes=slots,
+                sources=list(sources), raised_by=list(raised_by), same_family=same_family,
+                family_fallback=family_fallback)
+
+
+def positive(severity, *, result="introduced"):
+    return vote(result, severity, trigger="tree/src/a.go:7 `return early`",
+                base="base_tree/src/a.go:9 `return normal`", checked=["src/other.go:18"])
+
+
+def attempt(tmp_path, *, empty=False):
+    _, rdir = make_run(tmp_path, mode="delta")
+    radir = rdir / "review" / "02"
+    radir.mkdir()
+    wrj(radir / "checklist.jsonl", [{"lens": "selected-lens", "answer": "nothing", "reason": "selected reason"}])
+    wrj(radir / "prior.jsonl", [{"id": "old-finding", "status": "fixed", "reason": "selected prior"}])
+    stale_review = rdir / "review" / "03"
+    wrj(stale_review / "checklist.jsonl", [{"lens": "STALE CHECKLIST"}])
+    wrj(stale_review / "prior.jsonl", [{"reason": "STALE PRIOR"}])
+    vdir = rdir / "verify" / "02"
+    vdir.mkdir()
+    dump(vdir / "state.json", {"format": pr_claims.FORMAT, "stage": "lite", "review": "02", "seats": SEATS,
+                               "ballots": {"C01": {"sources": {"fork-a": ["openai"], "fork-b": ["openai"],
+                                                               "independent": ["anthropic"]}},
+                                           "C03": {"sources": {"untracked": ["unknown"]}}}})
+    (vdir / "slot").mkdir()
+    dump(vdir / "slot" / "child.json", {"preset": "check-a", "input_tokens": 123, "output_tokens": 45})
+
+    # The first two rows have equal fingerprints and different supplied text.
+    c1 = candidate("a" * 12, "socket | leak\n## forged", "S1", "fork-a", meta={"nullable": None})
+    c2 = dict(c1, raised_by="fork-b", evidence="second occurrence\n```\n## fake heading ó")
+    c3 = dict(c1, raised_by="independent", evidence="strongest evidence with `ticks`")
+    c4 = candidate("b" * 12, "same anchor, other consequence", "S3", "independent")
+    c5 = candidate("c" * 12, "uncertain output", "S2", "untracked")
+    c6 = candidate("d" * 12, "old behavior", "S1", "independent", line=9)
+    c7 = candidate("e" * 12, "not yet located", "S2", [], file="", line=0)
+    c8 = candidate("f" * 12, "synthesized checklist refutation", "S3", "check-a",
+                   source="claim:selected-lens", evidence_notes=["refutation occurrence detail"])
+    rows = pr_claims.snapshot_rows([c1, c2, c3, c4, c5, c6, c7], [c8])
+    a, b, c, d, e, f, g, h = rows
+    claims = [group("C01", [a, b, c], c, fallback=False), group("C02", [d], fallback=False),
+              group("C03", [e], fallback=False), group("C04", [f], fallback=False),
+              group("C05", [g], fallback=True), group("C06", [h], fallback=False)]
+    verdicts = [verdict(claims[0], "introduced", "S2", "S1", [positive("S2")],
+                        sources=("lite-fork", "independent"), raised_by=("fork-a", "fork-b", "independent"),
+                        same_family=True, family_fallback=True),
+                verdict(claims[1], "introduced", "S3", "S3", [positive("S3")]),
+                verdict(claims[2], "contested", "none", "S2", [positive("S2"),
+                        vote("not-real", "none", seat="check-b", family="openai",
+                             refutation="tree/src/a.go:12 rejects it"),
+                        vote(None, None, seat="untracked-check", family="unknown", error="invalid reply")],
+                        raised_by=("untracked",), sources=("untracked",)),
+                verdict(claims[3], "pre-existing", "S2", "S1", [positive("S2", result="pre-existing")]),
+                verdict(claims[4], "unproven", "none", "S2", [], raised_by=(), sources=()),
+                verdict(claims[5], "not-real", "none", "S3", [
+                    vote("not-real", "none", refutation="tree/src/a.go:10 prevents the result",
+                         checked=["additional negative detail"]),
+                    vote("not-real", "none", seat="check-b", family="openai", refutation="second refuting line")])]
+    if empty:
+        rows, claims, verdicts = [], [], []
+    else:
+        wrj(vdir / "claims.jsonl", [{"lens": "selected-lens", "verdict": "refuted", "findings": [c8]}])
+    dump(vdir / "merge.json", {"format": pr_claims.FORMAT, "rows": rows[::-1], "claims": claims, "notes": []})
+    wrj(vdir / "verdicts.jsonl", verdicts[::-1])
+    return rdir, vdir, rows
+
+
+def test_claim_report_sections_headline_votes_and_provenance(tmp_path):
+    rdir, _, _ = attempt(tmp_path)
+    text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
+    assert text.startswith("# Review: demo delta ")
+    assert "**1 introduced S1+S2 claim**" in text
+    assert "2 introduced; 1 contested; 1 pre-existing; 1 unproven; 1 not-real." in text
+    assert "Pre-existing claims are not charged to the PR" in text
+    assert re.findall(r"^## (.+)$", text, re.M) == [
+        "Introduced", "Contested", "Pre-existing", "Unproven", "Not real", "Checklist diagnostics",
+        "Prior findings", "Triage", "Process", "Cost", "Appendix: raw rows", "Disposition"]
+    introduced = section(text, "Introduced")
+    assert re.findall(r"^### (C\d+):", introduced, re.M) == ["C01", "C02"]
+    assert "- Verified severity: S2\n- Raised severity: S1" in introduced
+    assert "- Strongest row: `R000003` at src/a.go:7" in introduced
+    assert "- Members: R000001, R000002, R000003" in introduced
+    assert "Distinct sources: independent, lite-fork (same-family; family fallback)" in introduced
+    assert "Head / trigger: tree/src/a.go:7" in introduced and "Base: base" in introduced
+    contested = section(text, "Contested")
+    for fragment in ("introduced; severity: S2", "not-real; severity: none", "tree/src/a.go:12 rejects it",
+                     "invalid reply", "no verdict", "unknown provenance"):
+        assert fragment in contested
+    assert "(unlocated)" in section(text, "Unproven")
+    negative = section(text, "Not real")
+    assert "`C06`" in negative and "tree/src/a.go:10 prevents the result" in negative
+    assert "additional negative detail" not in negative
+    assert "additional negative detail" in section(text, "Appendix: raw rows")
+    assert "second refuting line" in section(text, "Appendix: raw rows")
+    checklist = section(text, "Checklist diagnostics")
+    assert "selected reason" in checklist and "refuted" in checklist and '"findings"' not in checklist
+    assert "selected prior" in section(text, "Prior findings")
+    assert "STALE" not in text and "foo:9" not in text
+    assert "parse-error" in section(text, "Process")
+    cost = section(text, "Cost")
+    assert "| check-a | 1 | 123 | 45 | 0 |" in cost
+    assert "anthropic/sonnet" in cost and "review-pr:verify-3" not in cost
+
+
+def test_triage_and_raw_occurrences_are_lossless_and_deterministic(tmp_path):
+    rdir, _, rows = attempt(tmp_path)
+    out = tmp_path / "report.md"
+    first = pr_report.write_report(rdir, out).read_bytes()
+    assert first == pr_report.write_report(rdir, out).read_bytes()
+    text = first.decode()
+    triage = section(text, "Triage")
+    entries = [line for line in triage.splitlines() if line.startswith("| `verify/")]
+    assert len(entries) == 6 and all(line.count("|") == 7 for line in entries)
+    assert set(re.findall(r"`verify/02/(C\d+)`", triage)) == {f"C{i:02d}" for i in range(1, 7)}
+    assert "socket &#124; leak / &#35;&#35; forged" in triage
+    appendix = section(text, "Appendix: raw rows")
+    recovered = [json.loads(raw) for raw in re.findall(r"^```json\n(.*?)\n```$", appendix, re.M | re.S)]
+    assert recovered == rows
+    assert "### R000007 (C05)\n\n- Merge fallback: yes; original tier: S2" in appendix
+
+
+def test_empty_claim_attempt_does_not_use_old_full_format_or_attempt(tmp_path):
+    rdir, _, _ = attempt(tmp_path, empty=True)
+    text = pr_report.write_report(rdir, tmp_path / "empty.md").read_text()
+    assert "**0 introduced S1+S2 claims**" in text
+    assert "## Confirmed" not in text and "leaks a socket" not in text
+    for _, title in pr_report.CLAIM_SECTIONS:
+        assert section(text, title).strip() == "(none)"
+    assert section(text, "Appendix: raw rows").strip() == "(none)"
+
+
+@pytest.mark.parametrize("value", [None, "other-v2"])
+def test_unknown_format_fails_without_writing(tmp_path, value):
+    rdir, vdir, _ = attempt(tmp_path, empty=True)
+    dump(vdir / "state.json", {"format": value})
+    out = tmp_path / "unknown.md"
+    with pytest.raises(Fail, match="unknown verify format"):
+        pr_report.write_report(rdir, out)
+    assert not out.exists()
+
+
+def test_shared_reader_error_is_reported_as_fail(tmp_path):
+    rdir, vdir, _ = attempt(tmp_path)
+    (vdir / "verdicts.jsonl").write_text("")
+    with pytest.raises(Fail, match="missing verdicts"):
+        pr_report.write_report(rdir, tmp_path / "invalid.md")
+
+
+def test_claim_report_refuses_inside_run_and_leaves_run_unchanged(tmp_path):
+    rdir, _, _ = attempt(tmp_path)
+
+    def snapshot():
+        return {path.relative_to(rdir): path.read_bytes() for path in rdir.rglob("*") if path.is_file()}
+
+    before = snapshot()
+    with pytest.raises(Fail, match="outside the run"):
+        pr_report.write_report(rdir, rdir / "subdir" / "report.md")
+    assert not (rdir / "subdir").exists()
+    pr_report.write_report(rdir, tmp_path / "report.md")
+    assert snapshot() == before

@@ -6,10 +6,9 @@ run.json, the packet manifest's seat policy, the children's child.json) and
 writes one markdown file to a path the operator names. It never writes into the
 run directory, because a run is never edited after it finishes.
 
-What is shown is what pr_verify decided. Confirmed and contested issues are
-shown, and incomplete ones too: a vote that never arrived is a verdict, not a
-dismissal, and an unverified cluster is not a dismissed one. A refuted issue
-stays in the run for calibration and is not shown. Members are selected by
+A claim-v1 report shows one entry per canonical claim, with its original
+occurrences in an appendix. Bucket reports show confirmed, contested and
+incomplete issues; refuted ones are only shown for lite. Bucket members are selected by
 their OWN verdict, never by their bucket's, and rendered with their own votes:
 a bucket is one row but holds several distinct issues, so a confirmed issue in a
 bucket with an incomplete sibling is still confirmed, and one issue's votes
@@ -29,10 +28,13 @@ child.json either: it comes from packet/manifest.json, the seat policy the run
 was built against, so no kind is decided in this module.
 """
 
+import html
 import json
 import os
 from pathlib import Path
+import re
 
+from . import pr_claims
 from .common import Fail
 from .runs import Home
 
@@ -127,18 +129,19 @@ def severity_map(rdir, vstate, claims):
     return sev
 
 
-def seat_kinds(rdir):
-    """{seat preset: kind} from packet/manifest.json: the seat policy the packet
+def seat_kinds(rdir, manifest_path=None):
+    """{seat preset: kind} from the manifest: the seat policy the packet
     was built against, recorded in the run. Kinds are policy, retuned by
     calibration, so this reads them from the run rather than deciding here which
     seat is which. A seat the manifest does not name is left out, and the caller
     books it as unknown, counted apart: never fundi, which would put a child of
     an unknown kind's tokens in a dollars column (the ruling on F8, so this and
     compare_pr's run_spend give one answer for one run)."""
-    manifest = load_json(rdir / "packet" / "manifest.json", "packet manifest")
+    manifest_path = manifest_path or rdir / "packet" / "manifest.json"
+    manifest = load_json(manifest_path, "packet manifest")
     seats = manifest.get("seats") if isinstance(manifest, dict) else None
     if not isinstance(seats, dict):
-        raise Fail(f"{rdir / 'packet' / 'manifest.json'}: no seats recorded; the run has no packet")
+        raise Fail(f"{manifest_path}: no seats recorded; the run has no packet")
     # A named entry with no kind is still a fundi seat: that is seat_kind's rule
     # for a preset whose policy omits the field, and gather writes the default.
     return {str(name): str((spec or {}).get("kind") or FUNDI) if isinstance(spec, dict) else FUNDI
@@ -477,7 +480,7 @@ def prior_section(rows):
     return lines
 
 
-def process_section(friction):
+def process_section(friction, *, display=str):
     """Friction grouped by kind then seat: what pushed the driver off its path,
     with the seat it happened at, so a run's rough edges are one list."""
     lines = ["## Process", ""]
@@ -488,10 +491,10 @@ def process_section(friction):
     for e in friction:
         groups.setdefault(str(e.get("kind") or "(no kind)"), []).append(e)
     for kind in sorted(groups):
-        lines += [f"### {kind}", ""]
+        lines += [f"### {display(kind)}", ""]
         for e in sorted(groups[kind], key=lambda r: (str(r.get("seat") or ""), str(r.get("at") or ""),
                                                      str(r.get("note") or ""))):
-            lines.append(f"- {str(e.get('seat') or '') or '(stage)'}: {e.get('note') or ''!s}")
+            lines.append(f"- {display(e.get('seat') or '(stage)')}: {display(e.get('note') or '')}")
         lines.append("")
     return lines
 
@@ -539,10 +542,10 @@ def cost_rows(children, kinds):
     return seats
 
 
-def cost_section(rdir, kinds):
+def cost_section(rdir, kinds, *, children=None, display=str):
     """Dollars per fundi seat, token volume per claude-kind seat: the same split
     gather estimated against, now with what the children actually reported."""
-    seats = cost_rows(child_rows(rdir), kinds)
+    seats = cost_rows(child_rows(rdir) if children is None else children, kinds)
     by_kind = {}
     for row in seats.values():
         by_kind.setdefault(row["kind"], []).append(row)
@@ -554,7 +557,7 @@ def cost_section(rdir, kinds):
              "| seat | children | cost_usd | cost not reported |",
              "| --- | --- | --- | --- |"]
     for row in by_kind.get(FUNDI, []):
-        lines.append(f"| {row['seat'] or '(no seat)'} | {row['children']} | {money(row)} "
+        lines.append(f"| {display(row['seat'] or '(no seat)')} | {row['children']} | {money(row)} "
                      f"| {row['cost_missing']} |")
     if not by_kind.get(FUNDI):
         lines.append("| (none) | 0 | | |")
@@ -562,7 +565,7 @@ def cost_section(rdir, kinds):
               "| seat | children | input_tokens | output_tokens | tokens not reported |",
               "| --- | --- | --- | --- | --- |"]
     for row in by_kind.get(CLAUDE, []):
-        lines.append(f"| {row['seat'] or '(no seat)'} | {row['children']} | {row['tin']} "
+        lines.append(f"| {display(row['seat'] or '(no seat)')} | {row['children']} | {row['tin']} "
                      f"| {row['tout']} | {row['token_missing']} |")
     if not by_kind.get(CLAUDE):
         lines.append("| (none) | 0 | | | |")
@@ -570,7 +573,7 @@ def cost_section(rdir, kinds):
         for row in by_kind[CLAUDE]:
             if not row["token_reported"]:
                 # A claude seat that reported no usage is unknown, not zero.
-                lines.append(f"seat {row['seat']}: tokens not reported by {row['token_missing']} "
+                lines.append(f"seat {display(row['seat'])}: tokens not reported by {row['token_missing']} "
                              f"child(ren), so the volume is not shown as 0")
     if by_kind.get(UNKNOWN_KIND):
         lines += ["", ("Seats whose kind the run does not record (neither dollars nor tokens are "
@@ -578,7 +581,7 @@ def cost_section(rdir, kinds):
                   "| seat | children | cost_usd | token volume |",
                   "| --- | --- | --- | --- |"]
         for row in by_kind[UNKNOWN_KIND]:
-            lines.append(f"| {row['seat'] or '(no seat)'} | {row['children']} | {money(row)} "
+            lines.append(f"| {display(row['seat'] or '(no seat)')} | {row['children']} | {money(row)} "
                          f"| {token_volume(row)} |")
     lines.append("")
     return lines
@@ -658,6 +661,23 @@ def write_report(rdir: Path, out: Path) -> Path:
         raise Fail(f"{rdir / 'run.json'}: expected an object")
 
     vdir = latest_attempt(rdir / "verify", "verify")
+    state_path = vdir / "state.json"
+    vstate = load_json(state_path, "verify state") if state_path.exists() else {}
+    if not isinstance(vstate, dict):
+        raise Fail(f"{state_path}: expected an object")
+    if "format" not in vstate:
+        lines = legacy_report(rdir, run, vdir, vstate)
+    elif vstate["format"] == pr_claims.FORMAT:
+        lines = claim_report(rdir, run, vdir, vstate)
+    else:
+        raise Fail(f"{state_path}: unknown verify format {vstate['format']!r}")
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines).rstrip("\n") + "\n")
+    return out
+
+
+def legacy_report(rdir, run, vdir, vstate):
     vfile = vdir / "verdicts.jsonl"
     if not vfile.exists():
         raise Fail(f"{vfile} not found; the verify did not finish")
@@ -666,7 +686,6 @@ def write_report(rdir: Path, out: Path) -> Path:
     # (it is not a finding, so it is not in verdicts.jsonl), and a refuted one's
     # finding supplies a severity no candidate carries.
     claims = read_jsonl(vdir / "claims.jsonl", "claims")
-    vstate = load_json(vdir / "state.json", "verify state") if (vdir / "state.json").exists() else {}
     severities = severity_map(rdir, vstate, claims)
     friction = read_jsonl(rdir / "friction.jsonl", "friction")
     radir = review_attempt_dir(rdir, vstate)
@@ -697,10 +716,182 @@ def write_report(rdir: Path, out: Path) -> Path:
     lines += process_section(friction)
     lines += cost_section(rdir, seat_kinds(rdir))
     lines += ["## Disposition", ""]
+    return lines
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(lines).rstrip("\n") + "\n")
-    return out
+
+CLAIM_SECTIONS = (("introduced", "Introduced"), ("contested", "Contested"),
+                  ("pre-existing", "Pre-existing"), ("unproven", "Unproven"),
+                  ("not-real", "Not real"))
+
+
+def report_text(value):
+    """Render data as one literal Markdown line, even in a table cell."""
+    text = " / ".join(str(value).splitlines()).strip()
+    return re.sub(r"[\\`*_{}\[\]()!|~#$]", lambda m: f"&#{ord(m[0])};", html.escape(text, quote=False))
+
+
+def json_block(value):
+    """JSON values round-trip without giving their text any Markdown structure."""
+    return ["```json", *json.dumps(value, indent=2, sort_keys=True).splitlines(), "```", ""]
+
+
+def claim_location(row):
+    file, line = row.get("file"), row.get("line")
+    if not file:
+        return "(unlocated)"
+    return report_text(f"{file}:{line}" if type(line) is int and line > 0 else f"{file} (line unknown)")
+
+
+def claim_vote_lines(votes):
+    if not votes:
+        return ["- Verification: no votes recorded"]
+    lines = []
+    for i, slot in enumerate(votes, 1):
+        vote = slot if isinstance(slot, dict) else {}
+        number = report_text(vote.get("slot", i))
+        seat = report_text(vote.get("seat") or "unknown seat")
+        family = report_text(vote.get("family") or "unknown")
+        verdict = report_text(vote.get("verdict") or "no verdict (missing vote)")
+        tier = report_text(vote.get("severity") or "not reported")
+        overlap = "; same-family" if vote.get("same_family") is True else ""
+        lines.append(f"- Vote {number}, {seat} (family: {family}{overlap}): {verdict}; severity: {tier}")
+        for key, label in (("trigger", "Head / trigger"), ("base", "Base"),
+                           ("refutation", "Refutation"), ("error", "Error")):
+            if vote.get(key):
+                lines.append(f"  - {label}: {report_text(vote[key])}")
+        for item in vote.get("checked") or []:
+            lines.append(f"  - Checked: {report_text(item)}")
+    return lines
+
+
+def claim_provenance(row, ballot):
+    sources = sorted(set(row["sources"]))
+    families = ballot.get("sources") or {}
+    notes = []
+    if row["same_family"]:
+        notes.append("same-family")
+    if row["family_fallback"]:
+        notes.append("family fallback")
+    if (not sources or not families or any(not fs or "unknown" in fs for fs in families.values())
+            or any(not isinstance(v, dict) or v.get("family") in (None, "", "unknown") for v in row["votes"])):
+        notes.append("unknown provenance")
+    return (f"{', '.join(map(report_text, sources)) or '(unknown)'}"
+            + (f" ({'; '.join(notes)})" if notes else ""))
+
+
+def canonical_claim_block(row, raw_by_id, ballot):
+    title = report_text(row["title"])
+    claim_id = row["id"]
+    votes = row["votes"]
+    if row["verdict"] == "not-real":
+        refutation = next((v["refutation"] for v in votes if isinstance(v, dict)
+                           and v.get("verdict") == "not-real" and v.get("refutation")), None)
+        evidence = report_text(refutation) if refutation else "Refuting line not recorded"
+        return [f"- `{claim_id}` {title}: {evidence} (details in appendix)"]
+
+    representative = row["representative"]
+    lines = [f"### {claim_id}: {title}", "", f"- Verified severity: {row['severity']}"]
+    if row["severity"] != row["raised_severity"]:
+        lines.append(f"- Raised severity: {row['raised_severity']}")
+    lines += [f"- Mechanism: {report_text(row['mechanism'])}",
+              f"- Consequence: {report_text(row['consequence'])}",
+              f"- Strongest row: `{representative}` at {claim_location(raw_by_id[representative])}",
+              f"- Claim location: {claim_location(row)}",
+              f"- Members: {', '.join(row['members'])}",
+              f"- Distinct sources: {claim_provenance(row, ballot)}"]
+    lines += claim_vote_lines(votes)
+    return lines + [""]
+
+
+def claim_triage(rows, attempt):
+    lines = ["## Triage", "", "| claim key | verdict | severity | finding | disposition | deciding lines |",
+             "| --- | --- | --- | --- | --- | --- |"]
+    for row in rows:
+        lines.append(f"| `verify/{attempt}/{row['id']}` | {row['verdict']} | {row['severity']} | "
+                     f"{report_text(row['title'])} |  |  |")
+    return lines + [""]
+
+
+def raw_appendix(rows, raw_by_id, ballots):
+    lines = ["## Appendix: raw rows", ""]
+    if not rows:
+        return lines + ["(none)", ""]
+    for row in rows:
+        claim_id = row["id"]
+        if row["verdict"] == "not-real":
+            lines += [f"### {claim_id}: verification details", "",
+                      f"- Verified severity: {row['severity']}; raised severity: {row['raised_severity']}",
+                      f"- Distinct sources: {claim_provenance(row, ballots.get(claim_id, {}))}",
+                      *claim_vote_lines(row["votes"]), ""]
+        for row_id in sorted(row["members"]):
+            raw = raw_by_id[row_id]
+            fallback = "yes" if row["fallback"] else "no"
+            original = report_text(raw.get("severity") or "not recorded")
+            lines += [f"### {row_id} ({claim_id})", "",
+                      f"- Merge fallback: {fallback}; original tier: {original}", "", *json_block(raw)]
+    return lines
+
+
+def checklist_diagnostics(radir, vdir):
+    checklist = read_jsonl(radir / "checklist.jsonl", "review checklist") if radir else []
+    checks = read_jsonl(vdir / "claims.jsonl", "checklist verification")
+    lines = ["## Checklist diagnostics", ""]
+    if not checklist and not checks:
+        return lines + ["(none)", ""]
+    for label, records in (("Review answers", checklist), ("Verification outcomes", checks)):
+        if records:
+            lines += [f"### {label}", ""]
+            for record in records:
+                # The appendix already carries the synthesized finding occurrences.
+                lines += json_block({k: v for k, v in record.items() if k != "findings"})
+    return lines
+
+
+def claim_report(rdir, run, vdir, vstate):
+    try:
+        rows, raw_by_id = pr_claims.load_claim_rows(vdir)
+    except ValueError as e:
+        raise Fail(str(e)) from e
+    radir = review_attempt_dir(rdir, vstate)
+    seats = vstate.get("seats") or {}
+    ballots = vstate.get("ballots") or {}
+    mode = str(run.get("mode") or "")
+    by_verdict = {verdict: [] for verdict, _ in CLAIM_SECTIONS}
+    for row in sorted(rows, key=lambda r: (severity_rank(r["severity"]), r["file"], r["line"], r["id"])):
+        by_verdict[row["verdict"]].append(row)
+    introduced = by_verdict["introduced"]
+    high = sum(row["severity"] in ("S1", "S2") for row in introduced)
+    lines = [f"# Review: {report_text(project_name(run))} {report_text(mode)} {report_text(target_label(run))}",
+             "", f"**{plural(high, 'introduced S1+S2 claim', 'introduced S1+S2 claims')}**.", "",
+             f"Run `{report_text(run.get('run_id') or rdir.name)}`, "
+             f"review/{radir.name if radir else '?'} and verify/{vdir.name}.", "",
+             "; ".join(f"{len(by_verdict[verdict])} {verdict}" for verdict, _ in CLAIM_SECTIONS) + ".", "",
+             "Forked reviewers share one source (`lite-fork`). Pre-existing claims are not charged to the PR.", ""]
+    for verdict, title in CLAIM_SECTIONS:
+        lines += [f"## {title}", ""]
+        for row in by_verdict[verdict]:
+            lines += canonical_claim_block(row, raw_by_id, ballots.get(row["id"], {}))
+        if not by_verdict[verdict]:
+            lines += ["(none)", ""]
+        elif verdict == "not-real":
+            lines.append("")
+    lines += checklist_diagnostics(radir, vdir)
+    if mode == "design":
+        lines += questions_section(read_jsonl(radir / "questions.jsonl", "questions") if radir else [])
+    if mode == "delta":
+        lines += prior_section(read_jsonl(radir / "prior.jsonl", "prior") if radir else [])
+    lines += claim_triage([row for verdict, _ in CLAIM_SECTIONS for row in by_verdict[verdict]], vdir.name)
+    lines += process_section(read_jsonl(rdir / "friction.jsonl", "friction"), display=report_text)
+    review_manifest = radir / "manifest.json" if radir else None
+    kinds = seat_kinds(rdir, review_manifest if review_manifest and review_manifest.exists() else None)
+    kinds.update({name: spec["kind"] for name, spec in seats.items() if spec.get("kind")})
+    children = [child for directory in (rdir / "packet", radir, vdir) if directory
+                for child in child_rows(directory)]
+    lines += cost_section(rdir, kinds, children=children, display=report_text)
+    if seats:
+        lines += ["### Verification seat metadata", "", *json_block(seats)]
+    lines += raw_appendix(rows, raw_by_id, ballots)
+    return lines + ["## Disposition", ""]
 
 
 def friction_rollup(home: Home, *, run: str | None = None, project: str | None = None) -> list[dict]:
