@@ -857,10 +857,9 @@ def test_recorded_override_corroborates_review_source_family(fake_rafiki, opted_
     assert metrics["model"] == actual
     assert metrics["requested_model"] == children["finder-liveness"]["requested_model"] == requested
     manifest = json.loads((rdir / "packet/manifest.json").read_text())
-    provenance, models = review_provenance(radir, manifest)
+    provenance = review_provenance(radir, manifest)
     row = lines(radir / "candidates.jsonl")[0]
     assert provenance(row, row["raised_by"]) == {family}
-    assert requested in models
 
 
 def test_review_rejects_missing_base_and_future_merger_drift_before_any_spawn(fake_rafiki, opted_in_review):
@@ -873,3 +872,24 @@ def test_review_rejects_missing_base_and_future_merger_drift_before_any_spawn(fa
     with pytest.raises(Fail, match="packet manifest"):
         pr_review.stage_review(fake_rafiki, home, args())
     assert not fake_rafiki.seat_spawns and not (rdir / "review").exists()
+
+
+@pytest.mark.parametrize("contents", [None, "{", "[]", "{}"])
+def test_review_requires_frozen_snapshot_only_for_opt_in(fake_rafiki, opted_in_review, contents):
+    home, rdir = opted_in_review
+    path = rdir / "packet/manifest.json"
+    if contents is None:
+        path.unlink()
+    else:
+        path.write_text(contents)
+    with pytest.raises(Fail, match="packet manifest"):
+        pr_review.stage_review(fake_rafiki, home, args())
+    assert not fake_rafiki.seat_spawns and not (rdir / "review").exists()
+
+    path_pr = rdir / "project/pr.json"
+    doc = json.loads(path_pr.read_text())
+    doc.pop("verify")
+    path_pr.write_text(json.dumps(doc))
+    scripted(fake_rafiki, finder_=FINDER_EMPTY, panel_=PANEL_EMPTY_OK)
+    pr_review.stage_review(fake_rafiki, home, args())
+    assert len(fake_rafiki.seat_spawns) == 4

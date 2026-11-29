@@ -443,10 +443,7 @@ def stage_review(rk, home, args):
         jobs[j["key"]] = j
     model = getattr(args, "model", None)
     cfg = pr_gather.full_verify_config(prj, mode)
-    manifest_path = rdir / "packet" / "manifest.json"
-    manifest = (read_json(manifest_path, "gather the packet first")
-                if cfg is not None or manifest_path.exists() else {})
-    frozen = pr_gather.frozen_verify_snapshot(manifest, cfg)
+    manifest = pr_gather.frozen_verify_snapshot(rdir, cfg)
     if cfg is not None:
         if model is not None:
             pr_gather.require_direct_model(model, "review model override")
@@ -455,7 +452,7 @@ def stage_review(rk, home, args):
         selected = dict.fromkeys(j["seat"] for j in jobs.values())
         live = pr_gather.seat_presets(rk, prj, claim_verify=True,
                                      selected=[*selected, pr_gather.MERGE_SEAT, *pool])
-        pr_gather.match_frozen_seats(live, frozen)
+        pr_gather.match_frozen_seats(live, manifest["seats"])
         if model is not None:
             for name in selected:
                 pr_gather.require_direct_model(model, f"review model override for {name}", kind=live[name]["kind"])

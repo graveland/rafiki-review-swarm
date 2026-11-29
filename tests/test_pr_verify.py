@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from review_swarm import pr_review, pr_verify
+from review_swarm import pr_gather, pr_review, pr_verify
 from review_swarm.common import AtCap, Fail
 from review_swarm.runs import Home
 
@@ -412,8 +412,11 @@ def panel_raiser_run(tmp_path, fake, **kw):
     return home, rdir, [vkey(0, mid, "review-pr:verify-1"), vkey(1, mid, "review-pr:verify-3")]
 
 
-def test_stage_writes_a_refuted_bucket_and_sets_done(tmp_path, fake_rafiki):
+@pytest.mark.parametrize("manifest", [None, "{}", "{", "[]"])
+def test_stage_writes_a_refuted_bucket_and_sets_done(tmp_path, fake_rafiki, manifest):
     home, rdir, keys = panel_raiser_run(tmp_path, fake_rafiki)
+    if manifest is not None:
+        (rdir / "packet/manifest.json").write_text(manifest)
     for key in keys:
         arm(fake_rafiki, key, verify_answer(True))
     summary = run_stage(fake_rafiki, home)
@@ -1199,6 +1202,10 @@ def test_opted_in_full_verification_preflight_is_retryable(tmp_path, fake_rafiki
     elif problem == "review":
         kwargs["review"] = "../01"
     home, rdir = make_run(tmp_path, pr=pr)
+    policy = pr_gather.full_verify_config({"verify": {}}, "pr")
+    seats = pr_gather.seat_presets(fake_rafiki, pr, claim_verify=True,
+                                  selected=[pr_verify.MERGER, *VERIFIERS.values()])
+    (rdir / "packet/manifest.json").write_text(json.dumps({"verify": policy, "seats": seats, "base": "abc123"}))
     if problem == "tree":
         (rdir / "tree").rename(rdir / "not-tree")
     with pytest.raises(Fail, match=message):

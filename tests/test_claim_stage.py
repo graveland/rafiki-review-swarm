@@ -77,7 +77,17 @@ def setup_case(tmp_path, fake, rows=(), checklist=(), *, policy=None, verify_cla
     run = dict(read(rdir / "run.json"), base="abc123", head="def456", base_tree=str(base))
     disk(rdir / "run.json", run)
     fake.presets.update(SPECS)
+    freeze_full_snapshot(fake, rdir, run, project)
     return home, rdir, run, project
+
+
+def freeze_full_snapshot(fake, rdir, run, project):
+    _, _, pool = pr_gather.full_claim_panel(project)
+    seats = pr_gather.seat_presets(fake, project, claim_verify=True, selected=[MERGER, *pool])
+    # Historical raising seats can differ from their verifier twins.
+    seats.update({name: OPENAI for name in project["panel"]})
+    disk(rdir / "packet/manifest.json", {"verify": pr_gather.full_verify_config(project, "pr"),
+                                         "base": run["base"], "seats": seats})
 
 
 def shared(fake, rdir, run, project, *, stop=lambda: None, tier="lite", specs=None, timeout=2):
@@ -89,22 +99,25 @@ def shared(fake, rdir, run, project, *, stop=lambda: None, tier="lite", specs=No
 
 def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeypatch):
     fake = fake_rafiki
-    one = cand("original-1", f"braces {{base_rules}} and {PANEL[0]}", raised_by=PANEL[0])
+    path = "src/anthropic/claude-actual.go"
+    quote = f'`kind == "claude"`, `provider: openai`, Anthropic GPT, `{PANEL[0]}`, `anthropic/claude-actual`'
+    one = dict(cand("original-1", "braces {base_rules}", raised_by=PANEL[0], evidence=quote),
+               file=path, source="only-source-label", model="only-model-label", author="only-author-label")
     two = dict(cand("original-2", "proof from second file", line=12, raised_by=PANEL[0]), file="src/bar.go")
     home, rdir, _, _ = setup_case(tmp_path, fake, [one, two])
-    manifest = {"seats": {PANEL[0]: OPENAI}}
-    disk(rdir / "packet/manifest.json", manifest)
+    for tree in ("tree", "base_tree"):
+        (rdir / tree / path).parent.mkdir()
+        (rdir / tree / path).write_text("package fixture\n" * 12)
     source = rdir / "review/01/source"
     source.mkdir()
     disk(source / "child.json", {"preset": PANEL[0], "model": "anthropic/claude-actual"})
-    one["evidence"] = "here is anthropic/claude-actual"
-    pr_verify.pr_review.write_jsonl(rdir / "review/01/candidates.jsonl", [one, two])
     finish = []
     real_save = pr_verify.save_state
     monkeypatch.setattr(pr_verify, "save_state", lambda d, st: (
         finish.append(d) if d == rdir and st.get("status") == "done" else None, real_save(d, st))[1])
     respond(fake, monkeypatch, lambda k, _: {"claims": [dict(group(1, "R000001", "R000002"),
-                                                             file="src/bar.go", line=12)]} if k == "merge" else vote())
+                                                             file="src/bar.go", line=12, mechanism=quote + " missing guard")]}
+            if k == "merge" else vote())
     out = run_stage(fake, home)
     vdir = rdir / "verify/01"
     assert out["claims"] == 1 and out["raw_rows"] == 2 and out["introduced"] == 1
@@ -112,8 +125,8 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
     assert not (rdir / pr_verify.CLAIM).exists()
     rows, raw = pr_claims.load_claim_rows(vdir)
     assert raw["R000001"] == dict(one, row_id="R000001")
-    assert {r["file"] for r in raw.values()} == {"src/foo.go", "src/bar.go"}
-    assert (rows[0]["file"], rows[0]["line"]) == ("src/foo.go", 10)
+    assert {r["file"] for r in raw.values()} == {path, "src/bar.go"}
+    assert (rows[0]["file"], rows[0]["line"]) == (path, 10)
     assert any(f["kind"] == "merge-location" for f in friction_log(rdir))
     assert not any(f["kind"] == "merge-fallback" for f in friction_log(rdir))
     assert rows[0]["raised_by"] == [PANEL[0]]
@@ -128,10 +141,19 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
     for s in fake.seat_spawns:
         prompt = s["instruction"]
         assert "{base_rules}" in prompt
-        assert "anthropic/claude-actual" not in prompt and PANEL[0] not in prompt
+        start = prompt.index("[" if s["preset"] == MERGER else "{", prompt.index("\n\n"))
+        payload, _ = json.JSONDecoder().raw_decode(prompt[start:])
+        members = ([r for b in payload for r in b["rows"]] if s["preset"] == MERGER
+                   else payload["member_evidence"])
+        member = next(r for r in members if r["row_id"] == "R000001")
+        assert member["file"] == path and member["evidence"] == quote
+        assert not {"raised_by", "source", "model", "author", "id"} & member.keys()
+        assert all(label not in prompt for label in ("only-source-label", "only-model-label", "only-author-label"))
         assert "proof from second file" in prompt and "original-1" not in prompt
+        assert read(vdir / s["labels"]["review/job"] / "child.json")["cost_usd"] == 0.01
         assert not s["packet_files"] and Path(s["cwd"]) == rdir
         if s["preset"] != MERGER:
+            assert payload["mechanism"] == quote + " missing guard"
             assert "Base comparison enabled" in prompt and "base_tree/" in prompt
 
 
@@ -249,7 +271,7 @@ def test_late_baseline_slot_and_parked_child(tmp_path, fake_rafiki, monkeypatch)
 @pytest.mark.parametrize("failure", ["spawn", "terminal", "all"])
 def test_unavailable_records_alternate_and_family_loss(tmp_path, fake_rafiki, monkeypatch, failure):
     fake = fake_rafiki
-    row = cand("a", "issue", raised_by=PANEL[0])
+    row = cand("a", "issue", raised_by="unknown-source", source="finder:test")
     home, rdir, _, _ = setup_case(tmp_path, fake, [row])
     # Both alternatives are GPT, so losing the Claude slot weakens verifier
     # diversity even though neither surviving verifier overlaps the source.
@@ -420,7 +442,9 @@ def test_infrastructure_exit_aborts_instead_of_publishing_partial_ballot(tmp_pat
 
 
 @pytest.mark.parametrize("drift", ["policy", "drop-policy", "drop-merger", "missing-verifier", "verifier-cap",
-                                  "merger-window", "merger-version", "provider", "base"])
+                                  "merger-window", "merger-version", "provider", "base", "missing-manifest",
+                                  "corrupt-json", "nonobject", "legacy-packet", "invalid-seats",
+                                  "boolean-version", "symlink"])
 def test_full_verify_rejects_snapshot_drift_before_attempt(tmp_path, fake_rafiki, monkeypatch, drift):
     fake = fake_rafiki
     home, rdir, run, project = setup_case(tmp_path, fake, [cand("a", "issue")])
@@ -446,7 +470,24 @@ def test_full_verify_rejects_snapshot_drift_before_attempt(tmp_path, fake_rafiki
         fake.presets[MERGER] = dict(fake.presets[MERGER], provider="mismatch")
     elif drift == "base":
         frozen["base"] = "wrong"
-    disk(rdir / "packet/manifest.json", frozen)
+    elif drift == "legacy-packet":
+        frozen.pop("verify")
+        frozen["seats"].pop(MERGER)
+    elif drift == "invalid-seats":
+        frozen["seats"][verifier] = "not a seat spec"
+    elif drift == "boolean-version":
+        frozen["seats"][verifier]["version"] = True
+    path = rdir / "packet/manifest.json"
+    disk(path, frozen)
+    if drift == "missing-manifest":
+        path.unlink()
+    elif drift == "corrupt-json":
+        path.write_text("{")
+    elif drift == "nonobject":
+        disk(path, [])
+    elif drift == "symlink":
+        target = path.rename(tmp_path / "valid-manifest.json")
+        path.symlink_to(target)
     with pytest.raises(Fail, match="packet manifest|provider"):
         run_stage(fake, home)
     assert not fake.seat_spawns and not (rdir / "verify/01").exists()
@@ -455,13 +496,14 @@ def test_full_verify_rejects_snapshot_drift_before_attempt(tmp_path, fake_rafiki
 
 def test_second_baseline_retry_tracks_first_slots_new_family(tmp_path, fake_rafiki, monkeypatch):
     fake = fake_rafiki
-    home, rdir, _, project = setup_case(tmp_path, fake, [cand("a", "issue")])
+    home, rdir, run, project = setup_case(tmp_path, fake, [cand("a", "issue")])
     pool = [f"test:verify-{i}" for i in range(6)]
     project["panel"] = [f"test:panel-{i}" for i in range(6)]
     project["verifiers"] = dict(zip(project["panel"], pool))
     disk(rdir / "project/pr.json", project)
     fake.presets.update(dict(zip(pool, [ANTHROPIC, OPENAI, OPENAI, OPENAI,
                                        {**ANTHROPIC, "kind": "fundi"}, ANTHROPIC])))
+    freeze_full_snapshot(fake, rdir, run, project)
 
     def reply(k, _):
         if k == "merge":
@@ -481,6 +523,45 @@ def test_second_baseline_retry_tracks_first_slots_new_family(tmp_path, fake_rafi
     assert not row["family_fallback"]
 
 
+def test_first_slot_retry_respects_answered_peer_and_exact_raiser(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    home, rdir, run, project = setup_case(tmp_path, fake)
+    pool = [f"test:verify-{i}" for i in range(5)]
+    project["panel"] = [f"test:panel-{i}" for i in range(5)]
+    project["verifiers"] = dict(zip(project["panel"], pool))
+    disk(rdir / "project/pr.json", project)
+    fake.presets.update(dict(zip(pool, [ANTHROPIC, OPENAI, OPENAI, ANTHROPIC, ANTHROPIC])))
+    freeze_full_snapshot(fake, rdir, run, project)
+    pr_verify.pr_review.write_jsonl(rdir / "review/01/candidates.jsonl", [cand("a", "issue", raised_by=pool[0])])
+    source = rdir / "review/01/source"
+    source.mkdir()
+    disk(source / "child.json", {"preset": pool[0], "model": "unknown-alias"})
+
+    def reply(key, _):
+        if key == "merge":
+            return {"claims": [group(1, "R000001")]}
+        if key == "vote-c01-slot-01-try-01":
+            raise Fail("provider unavailable")
+        return vote()
+
+    respond(fake, monkeypatch, reply)
+    # The second seat was planned as Anthropic, but the served route is GPT.
+    info = fake.child_info
+    monkeypatch.setattr(fake, "child_info", lambda cid: dict(info(cid), kind="fundi", model=OPENAI["model"])
+                        if "slot-02" in fake._children[cid]["name"] else info(cid))
+    run_stage(fake, home)
+    st = read(rdir / "verify/01/state.json")
+    jobs = st["jobs"]
+    assert jobs["vote-c01-slot-01-try-01"]["opposite_of"] is None
+    assert jobs["vote-c01-slot-01-try-01"]["seat"] == pool[1]
+    assert jobs["vote-c01-slot-01-try-02"]["opposite_of"] == "openai"
+    assert jobs["vote-c01-slot-01-try-02"]["seat"] == pool[4]
+    assert pool[0] not in {j["seat"] for j in jobs.values()}
+    [row], _ = pr_claims.load_claim_rows(rdir / "verify/01")
+    assert [v["family"] for v in row["votes"]] == ["anthropic", "openai"]
+    assert not row["same_family"] and not row["family_fallback"]
+
+
 def test_merge_budget_fits_869_sized_input_without_truncation(tmp_path, fake_rafiki, monkeypatch):
     fake = fake_rafiki
     # Synthetic rows sized against a dry render of the 122 original #869 candidates.
@@ -495,8 +576,7 @@ def test_merge_budget_fits_869_sized_input_without_truncation(tmp_path, fake_raf
             task = kw["instruction"]
             assert 167_000 <= len(task.encode()) <= 250_000
             assert all(f"R{i:06}" in task for i in range(1, 123))
-            assert task.index("Answer with ONE final message as [identity omitted]") < task.index("TOOLS AVAILABLE")
-            assert "says OpenAI" not in task
+            assert task.index("Answer with ONE final message as GPT, says OpenAI") < task.index("TOOLS AVAILABLE")
             return "```JSON\n" + json.dumps({"claims": [group(1, *(f"R{i:06}" for i in range(1, 123)))]}) + "\n```"
         return vote()
 

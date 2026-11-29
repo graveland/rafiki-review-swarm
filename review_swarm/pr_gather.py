@@ -239,26 +239,38 @@ def frozen_claim_base(rdir, run, cfg, manifest=None):
     return path
 
 
-def frozen_verify_snapshot(manifest, cfg, *, allow_legacy=False):
-    """Distinguish a legacy packet from a partial or drifted verification snapshot."""
+def frozen_verify_snapshot(rdir, cfg):
+    """Require the gathered snapshot for opt-in, without imposing it on old runs."""
+    path = rdir / "packet" / "manifest.json"
+    if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
+        if cfg is None:
+            return None
+        raise Fail("missing frozen packet manifest; gather a new run")
+    try:
+        manifest = json.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        if cfg is None:
+            return None
+        raise Fail(f"cannot read frozen packet manifest; gather a new run: {e}") from e
     if not isinstance(manifest, dict):
-        raise Fail("packet manifest must be an object")
-    seats = manifest.get("seats", {})
-    if cfg is not None and not isinstance(seats, dict):
-        raise Fail("packet manifest has no seat policy; gather a new run")
-    marked = "verify" in manifest or (isinstance(seats, dict) and MERGE_SEAT in seats)
-    if not marked and (allow_legacy or cfg is None):
+        if cfg is None:
+            return None
+        raise Fail("packet manifest must be an object; gather a new run")
+    seats = manifest.get("seats")
+    if cfg is None and "verify" not in manifest and not (isinstance(seats, dict) and MERGE_SEAT in seats):
         return None
     if cfg is None or json.dumps(manifest.get("verify"), sort_keys=True) != json.dumps(cfg, sort_keys=True):
         raise Fail("packet manifest does not match full verify config; gather a new run")
+    if not isinstance(seats, dict) or not all(isinstance(spec, dict) for spec in seats.values()):
+        raise Fail("packet manifest has an invalid seat policy; gather a new run")
     if MERGE_SEAT not in seats:
         raise Fail("packet manifest has no merge seat policy; gather a new run")
-    return seats
+    return manifest
 
 
 def match_frozen_seats(live, frozen):
     for name, spec in live.items():
-        if spec != frozen.get(name):
+        if json.dumps(spec, sort_keys=True) != json.dumps(frozen.get(name), sort_keys=True):
             raise Fail(f"preset {name} does not match the packet manifest; gather a new run")
 
 
