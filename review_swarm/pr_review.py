@@ -297,6 +297,8 @@ def collect_child(rk, adir, rdir, tree, mode, job, info, conv, packet_files):
     m["delivery"] = job["delivery"]
     if job.get("claim_verify"):
         m["kind"] = {"prefill": "fundi", "read-list": "claude"}.get(job["delivery"])
+    if job.get("requested_model") is not None:
+        m["requested_model"] = job["requested_model"]
     (cdir / "child.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n")
     answer = answer_with_json(conv) if conv else None
     (cdir / "raw.md").write_text(answer or "")
@@ -441,25 +443,26 @@ def stage_review(rk, home, args):
         jobs[j["key"]] = j
     model = getattr(args, "model", None)
     cfg = pr_gather.full_verify_config(prj, mode)
+    manifest_path = rdir / "packet" / "manifest.json"
+    manifest = (read_json(manifest_path, "gather the packet first")
+                if cfg is not None or manifest_path.exists() else {})
+    frozen = pr_gather.frozen_verify_snapshot(manifest, cfg)
     if cfg is not None:
         if model is not None:
             pr_gather.require_direct_model(model, "review model override")
-        manifest = read_json(rdir / "packet" / "manifest.json", "gather the packet first")
-        if not isinstance(manifest, dict) or manifest.get("verify") != cfg:
-            raise Fail("packet manifest does not match full verify config; gather a new run")
-        frozen = manifest.get("seats")
-        if not isinstance(frozen, dict):
-            raise Fail("packet manifest has no seat policy; gather a new run")
+        pr_gather.frozen_claim_base(rdir, run, cfg, manifest)
+        _, _, pool = pr_gather.full_claim_panel(prj)
         selected = dict.fromkeys(j["seat"] for j in jobs.values())
-        live = pr_gather.seat_presets(rk, prj, claim_verify=True, selected=selected)
-        for name, spec in live.items():
-            if spec != frozen.get(name):
-                raise Fail(f"preset {name} does not match the packet manifest; gather a new run")
-            if model is not None:
-                pr_gather.require_direct_model(model, f"review model override for {name}", kind=spec["kind"])
+        live = pr_gather.seat_presets(rk, prj, claim_verify=True,
+                                     selected=[*selected, pr_gather.MERGE_SEAT, *pool])
+        pr_gather.match_frozen_seats(live, frozen)
+        if model is not None:
+            for name in selected:
+                pr_gather.require_direct_model(model, f"review model override for {name}", kind=live[name]["kind"])
         for j in jobs.values():
             j["claim_verify"] = True
     for j in jobs.values():
+        j["requested_model"] = model
         j["instruction"] = with_tools(rdir, j["instruction"])
 
     # Everything the stage reads is in place, so this is the point of no return:
@@ -521,6 +524,8 @@ def stage_review(rk, home, args):
             return None
         job.update({"child_id": cid, "conversation_id": sid, "delivery": delivery, "spawned_at": time.time()})
         spawned[job["key"]] = {"child_id": cid, "conversation_id": sid, "delivery": delivery}
+        if job.get("requested_model") is not None:
+            spawned[job["key"]].update(seat=job["seat"], requested_model=job["requested_model"])
         save_children()
         return cid
 

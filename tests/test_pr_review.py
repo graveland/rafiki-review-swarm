@@ -786,15 +786,20 @@ def test_every_review_seat_is_told_the_project_s_tools_before_its_answer_contrac
 def opted_in_review(fake_rafiki, tmp_path):
     home, rdir = make_run(tmp_path)
     config = rdir / "project" / "pr.json"
-    doc = {**json.loads(config.read_text()), "verify": {}}
+    verifiers = {seat: f"review-pr:verify-{i}" for i, seat in enumerate(PANEL)}
+    doc = {**json.loads(config.read_text()), "verify": {}, "verifiers": verifiers}
+    run_file = rdir / "run.json"
+    run_file.write_text(json.dumps({**json.loads(run_file.read_text()), "base": "abc123"}))
+    (rdir / "base_tree").mkdir()
     config.write_text(json.dumps(doc))
     # These jobs all use the fundi runtime, which accepts a direct GPT override.
     fake_rafiki.presets = {
-        seat: {"kind": "fundi", "model": "gptapi/gpt-sol-latest"} for seat in SEATS
+        seat: {"kind": "fundi", "model": "gptapi/gpt-sol-latest"} for seat in [*SEATS, pr_gather.MERGE_SEAT, *verifiers.values()]
     }
-    seats = pr_gather.seat_presets(fake_rafiki, doc, claim_verify=True, selected=SEATS)
+    seats = pr_gather.seat_presets(fake_rafiki, doc, claim_verify=True,
+                                  selected=[*SEATS, pr_gather.MERGE_SEAT, *verifiers.values()])
     (rdir / "packet" / "manifest.json").write_text(json.dumps({
-        "verify": pr_gather.full_verify_config(doc, "pr"), "seats": seats,
+        "verify": pr_gather.full_verify_config(doc, "pr"), "seats": seats, "base": "abc123",
     }))
     return home, rdir
 
@@ -833,3 +838,38 @@ def test_opted_in_review_keeps_the_actual_child_model_for_verification(
     assert metrics["model"] == model and metrics["kind"] == "fundi"
     manifest = json.loads((rdir / "packet" / "manifest.json").read_text())
     assert manifest["seats"]["review-pr:finder"]["model"] == "gptapi/gpt-sol-latest"
+
+
+@pytest.mark.parametrize("actual,family", [(None, "anthropic"), ("gptapi/gpt-contradicts", "unknown"),
+                                           ("anthropic/claude-served", "anthropic"), ("alias", "unknown")])
+def test_recorded_override_corroborates_review_source_family(fake_rafiki, opted_in_review, monkeypatch, actual, family):
+    from review_swarm.pr_verify import review_provenance
+
+    home, rdir = opted_in_review
+    requested = "anthropic/claude-requested"
+    child_info = fake_rafiki.child_info
+    monkeypatch.setattr(fake_rafiki, "child_info", lambda cid: {**child_info(cid), "model": actual})
+    scripted(fake_rafiki, finder_=FINDER_HIT, panel_=PANEL_HIT)
+    pr_review.stage_review(fake_rafiki, home, args(model=requested))
+    radir = rdir / "review/01"
+    metrics = json.loads((radir / "finder-liveness/child.json").read_text())
+    children = json.loads((radir / "children.json").read_text())
+    assert metrics["model"] == actual
+    assert metrics["requested_model"] == children["finder-liveness"]["requested_model"] == requested
+    manifest = json.loads((rdir / "packet/manifest.json").read_text())
+    provenance, models = review_provenance(radir, manifest)
+    row = lines(radir / "candidates.jsonl")[0]
+    assert provenance(row, row["raised_by"]) == {family}
+    assert requested in models
+
+
+def test_review_rejects_missing_base_and_future_merger_drift_before_any_spawn(fake_rafiki, opted_in_review):
+    home, rdir = opted_in_review
+    (rdir / "base_tree").rmdir()
+    with pytest.raises(Fail, match="frozen base_tree"):
+        pr_review.stage_review(fake_rafiki, home, args())
+    (rdir / "base_tree").mkdir()
+    fake_rafiki.presets[pr_gather.MERGE_SEAT]["max_cost"] = 10
+    with pytest.raises(Fail, match="packet manifest"):
+        pr_review.stage_review(fake_rafiki, home, args())
+    assert not fake_rafiki.seat_spawns and not (rdir / "review").exists()

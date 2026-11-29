@@ -1290,3 +1290,27 @@ def test_delta_rejects_unknown_or_corrupted_claim_attempt(run_dir, bad):
     with pytest.raises(Fail, match=match):
         build(run_dir)
     assert run_dir.rk.seat_spawns == []
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_gather_missing_base_only_allowed_when_comparison_is_disabled(run_dir, disabled):
+    opt_in_full(run_dir, verify={"compare_base": not disabled})
+    (run_dir.rdir / "base_tree").rename(run_dir.rdir / "missing_frozen_base")
+    if disabled:
+        assert build(run_dir)["verify"]["compare_base"] is False
+        assert run_dir.rk.seat_spawns
+    else:
+        with pytest.raises(Fail, match="frozen base_tree"):
+            build(run_dir)
+        assert not run_dir.rk.seat_spawns and not (run_dir.rdir / "packet/manifest.json").exists()
+
+
+def test_opted_in_estimate_reconciles_targets_with_pool_shortfalls(run_dir):
+    opt_in_full(run_dir, verify={"per_claim": 4, "escalate": ["S1"], "escalate_to": 5})
+    manifest = build(run_dir)
+    ver = pr_gather.estimate(run_dir.rk, run_dir.rdir, manifest)["verify"]
+    assert ver["baseline_vote_target"] == (sum(ver["baseline_votes_by_seat"].values()) +
+                                           ver["baseline_unfilled_at_pool_size"])
+    assert ver["baseline_unfilled_at_pool_size"] == ver["assumed_claims"]
+    assert ver["additional_votes_by_seat"] == {}
+    assert ver["additional_unfilled_at_pool_size"] == ver["additional_votes_if_all_qualify"] == ver["assumed_claims"]

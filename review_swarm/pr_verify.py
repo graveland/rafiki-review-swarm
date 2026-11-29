@@ -33,7 +33,7 @@ import re
 import sys
 import time
 
-from . import analysis, pr_claims, pr_review
+from . import analysis, pr_claims, pr_gather, pr_review
 from .common import AtCap, Fail, PROMPTS, fanout, last_json_block, now_iso, render_prompt
 from .pr_state import (
     append_friction,
@@ -43,7 +43,7 @@ from .pr_state import (
     save_state,
 )
 from .presets import live_seat, seat_kind
-from .rafiki_io import answer_with_json, prefill_read
+from .rafiki_io import answer_with_json, final_answer, prefill_read
 from .runs import next_attempt, run_cwd, run_text, with_tools
 from .stages import AT_CAP, child_metrics, clock_expired, model_labels, settled
 
@@ -728,19 +728,24 @@ def verify_run(rk, args, rdir, run, state) -> dict:
     prd = pr_review.read_json(rdir / "project" / "pr.json", "pr config")
     if not isinstance(prd, dict):
         raise Fail("pr.json: expected a configuration object")
-    try:
-        cfg = pr_claims.verify_config(prd, "full", run.get("mode"))
-    except ValueError as exc:
-        raise Fail(f"pr.json: {exc}") from exc
+    cfg = pr_gather.full_verify_config(prd, run.get("mode"))
+    manifest_path = rdir / "packet" / "manifest.json"
+    manifest = pr_review.read_json(manifest_path, "gather the packet first") if manifest_path.exists() else {}
+    frozen = pr_gather.frozen_verify_snapshot(manifest, cfg, allow_legacy=True)
     if cfg is not None:
         if getattr(args, "model", None):
             raise Fail("--model is not supported for claim verification; configure verifier presets instead")
-        _, _, pool = full_claim_panel(prd)
+        _, _, pool = pr_gather.full_claim_panel(prd)
         if getattr(args, "review", None) and not re.fullmatch(r"[0-9]+", str(args.review)):
             raise Fail("--review must name a numbered review attempt")
         radir = review_attempt(rdir, getattr(args, "review", None))
-        historical = optional_object(rdir / "packet" / "manifest.json").get("seats") or {}
-        seats = {**historical, **live_claim_specs(rk, [MERGER, *pool])}
+        frozen_root(rdir, run, "tree")
+        pr_gather.frozen_claim_base(rdir, run, cfg, manifest if frozen is not None else None)
+        names = [MERGER, *pool]
+        live = pr_gather.seat_presets(rk, prd, claim_verify=True, selected=names)
+        if frozen is not None:
+            pr_gather.match_frozen_seats(live, frozen)
+        seats = {**(manifest.get("seats") or {}), **with_claim_context_windows(rk, live)}
         vdir, summary = run_claim_attempt(
             rk, rdir, run, radir, tier="full", cfg=cfg, seats=seats, delivery_of={},
             parallel=args.parallel, timeout=getattr(args, "timeout", 1800),
@@ -1003,9 +1008,9 @@ def verify_run(rk, args, rdir, run, state) -> dict:
             "buckets": buckets}
 
 
-MERGER = "review-merge:merge"
+MERGER = pr_gather.MERGE_SEAT
 LITE_VERIFIERS = ("review-lite:verify-claude", "review-lite:verify-gpt")
-_SEAT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?")
+_CLAIM_JSON_FENCE = re.compile(r"```json(?=\s*\n)", re.IGNORECASE)
 _AVAILABILITY = re.compile(
     r"\b(?:quota|rate[ -]limit(?:ed)?|429|529|overload(?:ed)?|provider (?:failure|error|unavailable)|"
     r"budget (?:cap|exhausted)|(?:model|provider) (?:is )?not available)\b", re.IGNORECASE)
@@ -1018,22 +1023,6 @@ _READ_ONLY = (
 )
 
 
-def full_claim_panel(prd):
-    panel, mapping = prd.get("panel"), prd.get("verifiers")
-    if not isinstance(panel, list) or not panel or not all(
-            isinstance(s, str) and _SEAT_NAME.fullmatch(s) for s in panel):
-        raise Fail("pr.json: panel must contain valid preset names")
-    if len(set(panel)) != len(panel):
-        raise Fail("pr.json: duplicate panel seat")
-    if not isinstance(mapping, dict) or set(mapping) != set(panel) or not all(
-            isinstance(s, str) and _SEAT_NAME.fullmatch(s) for s in mapping.values()):
-        raise Fail("pr.json: verifiers must map each panel seat to a valid verifier preset")
-    pool = [mapping[s] for s in panel]
-    if len(set(pool)) != len(pool):
-        raise Fail("pr.json: distinct verifier seats are required")
-    return panel, mapping, pool
-
-
 def optional_object(path):
     if not path.exists():
         return {}
@@ -1041,12 +1030,23 @@ def optional_object(path):
     return doc if isinstance(doc, dict) else {}
 
 
-def live_claim_specs(rk, names):
+def claim_context_windows(rk):
     catalog = getattr(rk.c, "list_models", None)
     windows = {}
     for row in (catalog() or []) if callable(catalog) else []:
         get = row.get if isinstance(row, dict) else lambda k, row=row: getattr(row, k, None)
         windows[get("id")] = get("context_window")
+    return windows
+
+
+def with_claim_context_windows(rk, specs):
+    windows = claim_context_windows(rk)
+    return {name: {**spec, "context_window": spec.get("context_window") or windows.get(spec["model"])}
+            for name, spec in specs.items()}
+
+
+def live_claim_specs(rk, names):
+    windows = claim_context_windows(rk)
     out = {}
     for name in names:
         live = live_seat(rk, name)
@@ -1160,28 +1160,33 @@ def raising_seats(row):
 
 def review_provenance(radir, manifest):
     """Index actual children first, including per-occurrence matches for a shared seat."""
-    state = optional_object(radir / "state.json")
     recorded = optional_object(radir / "children.json")
+    historical = manifest.get("seats") or {}
     by_finding, by_seat = defaultdict(set), defaultdict(set)
     models = set()
-    for path in sorted(radir.glob("*/child.json")):
-        meta = optional_object(path)
-        key = path.parent.name
+    for key in sorted(set(recorded) | {p.parent.name for p in radir.glob("*/child.json")}):
+        if key in ("", ".", "..") or Path(key).name != key or (radir / key).is_symlink():
+            continue
+        meta = optional_object(radir / key / "child.json")
         cell = (manifest.get("cells") or {}).get(key) or {}
         child = recorded.get(key) or {}
         seat = meta.get("preset") or child.get("seat") or cell.get("seat")
         if not isinstance(seat, str) or not seat:
             continue
-        overrides = state.get("model_overrides") or {}
-        model = meta.get("model") or child.get("model") or overrides.get(seat) or state.get("model")
-        if isinstance(model, str) and model:
-            models.add(model)
-        old = (manifest.get("seats") or {}).get(seat) or {}
-        # An explicit actual route takes priority over a Claude kind inherited
-        # from historical policy when the latter cannot describe that route.
-        family = provenance_family(meta.get("kind") or old.get("kind"), model or old.get("model"))
+        old = historical.get(seat) or {}
+        kind = meta.get("kind") or {"prefill": "fundi", "read-list": "claude"}.get(child.get("delivery"))
+        actual = meta.get("model") or child.get("model")
+        requests = tuple(m for m in (meta.get("requested_model"), child.get("requested_model")) if m)
+        models.update(m for m in (actual, *requests) if isinstance(m, str) and m)
+        requested = requests[0] if requests else None
+        family = provenance_family(kind or old.get("kind"), actual or requested or old.get("model"))
+        requested_family = provenance_family(kind, requested) if requested else None
+        if ((len(requests) > 1 and requests[0] != requests[1]) or
+                (actual and requested_family not in (None, "unknown", family))
+                or (kind == "claude" and family == "openai")):
+            family = "unknown"
         by_seat[seat].add(family)
-        result = optional_object(path.parent / "result.json")
+        result = optional_object(radir / key / "result.json")
         for finding in pr_review.as_list(result, "findings"):
             if isinstance(finding, dict):
                 by_finding[seat, normalize(finding)["id"]].add(family)
@@ -1190,9 +1195,8 @@ def review_provenance(radir, manifest):
         matches = by_finding.get((seat, normalize(row)["id"])) or by_seat.get(seat)
         if matches:
             return matches
-        old = (manifest.get("seats") or {}).get(seat) or {}
-        model = (state.get("model_overrides") or {}).get(seat) or state.get("model") or old.get("model")
-        return {provenance_family(old.get("kind"), model)}
+        old = historical.get(seat) or {}
+        return {provenance_family(old.get("kind"), old.get("model"))}
 
     return families, models
 
@@ -1254,7 +1258,7 @@ class ClaimJobs:
             status = "unavailable" if _AVAILABILITY.search(f"{exc} {reason}") else "spawn-error"
             self.fail(key, status, str(exc))
             self.save()
-            if status == "spawn-error" and job["kind"] != "merge":
+            if status == "spawn-error":
                 raise
             return None
         self.live[cid] = key
@@ -1270,7 +1274,9 @@ class ClaimJobs:
         metrics = child_metrics(info, conv, set(self.inputs[key][1]))
         actual = info.get("model")
         spec = self.state["seats"][job["seat"]]
-        job["family"] = provenance_family(info.get("kind") or spec.get("kind"), actual or spec.get("model"))
+        kind = info.get("kind") or spec.get("kind")
+        family = provenance_family(kind, actual or spec.get("model"))
+        job["family"] = "unknown" if kind == "claude" and family == "openai" else family
         if "source_families" in job:
             sources = set(job["source_families"])
             job["same_family"] = job["family"] != "unknown" and job["family"] in sources
@@ -1278,32 +1284,34 @@ class ClaimJobs:
         metrics.update(kind=info.get("kind") or spec.get("kind"), preset=job["seat"],
                        delivery=ch["delivery"], wall_s=round(time.time() - ch["spawned_at"], 1))
         write_attempt_json(jdir / "child.json", metrics)
-        answer = answer_with_json(conv) or ""
+        latest = final_answer(conv) or ""
+        answer = latest if _CLAIM_JSON_FENCE.search(latest) else (answer_with_json(conv) or "")
         (jdir / "raw.md").write_text(answer)
         status = info.get("status")
         exit_code = info.get("exit_code")
         timed_out = (self.timeout is not None and clock_expired(ch, self.timeout) and
                      status != "exited" and (status != "idle" or not answer))
         diagnostics = " ".join(str(obj.get(k) or "") for obj in (info, conv or {})
-                               for k in ("error", "reason", "exit_reason", "failure", "message"))
-        if status == "exited" and "```json" not in answer:
+                               for k in ("error", "reason", "exit_reason", "failure", "message", "display_msg"))
+        fence = _CLAIM_JSON_FENCE.search(answer)
+        if status == "exited" and not fence:
             get = getattr(self.rk.c, "get", None)
-            if callable(get) and not _AVAILABILITY.search(diagnostics):
-                # The SDK child summary can carry the terminal display message
-                # even when there is no conversation export or final answer.
+            if callable(get):
+                # The SDK summary may have terminal diagnostics absent from child_info.
                 with suppress(Exception):
                     child = get(cid)
-                    diagnostics += " " + str(getattr(child, "display_msg", ""))
-                    exit_code = getattr(child, "exit_code", exit_code)
-            diagnostics = (diagnostics + " " + answer).strip()
+                    diagnostics += " " + str(getattr(child, "display_msg", "") or "")
+                    if exit_code is None:
+                        exit_code = getattr(child, "exit_code", None)
+            diagnostics = diagnostics.strip()
         self.rk.stop(cid)
         del self.live[cid]
         ch["collected"] = True
-        if status == "exited" and "```json" not in answer and _AVAILABILITY.search(diagnostics):
+        if status == "exited" and not answer.strip() and _AVAILABILITY.search(diagnostics):
             self.fail(key, "unavailable", diagnostics)
         elif timed_out:
             self.fail(key, "timeout", "child exceeded the verification timeout without settling")
-        elif status == "exited" and exit_code and "```json" not in answer and job["kind"] != "merge":
+        elif status == "exited" and exit_code and not fence:
             error = f"{key}: child exited {exit_code} without an answer: {diagnostics}"
             self.fail(key, "child-error", error)
             self.save()
@@ -1312,7 +1320,7 @@ class ClaimJobs:
             try:
                 if not answer:
                     raise ValueError(f"no final answer (status {status})")
-                result = last_json_block(answer)
+                result = last_json_block(_CLAIM_JSON_FENCE.sub("```json", answer))
                 if not isinstance(result, dict):
                     raise ValueError("answer is not an object")
                 write_attempt_json(jdir / "response.json", result)
@@ -1356,7 +1364,11 @@ def anonymous_projection(seats, rows, rdir, tree, base, models):
     identities.update(models)
     identities.update(model.split("[", 1)[0] for model in models)
     identities.update(s["model"].split("[", 1)[0] for s in seats.values() if isinstance(s.get("model"), str))
-    redact = re.compile("|".join(re.escape(x) for x in sorted(identities, key=lambda x: (-len(x), x))))
+    exact = [re.escape(x) for x in sorted(identities, key=lambda x: (-len(x), x)) if len(x) > 3]
+    words = {x for x in identities if 0 < len(x) <= 3} | {"Claude", "GPT", "Anthropic", "OpenAI"}
+    path_identity = re.compile("|".join(exact)) if exact else None
+    family_words = [rf"(?<![\w.-])(?i:{re.escape(x)})(?![\w.-])" for x in sorted(words)]
+    redact = re.compile("|".join(exact + family_words))
 
     def text(value):
         return redact.sub("[identity omitted]", str(value or ""))
@@ -1367,7 +1379,7 @@ def anonymous_projection(seats, rows, rdir, tree, base, models):
         if safe_read_path(tree, value) is None or (base and safe_read_path(base, value) is None):
             append_friction(rdir, {"kind": "unsafe-path", "note": f"omitted prompt location {value!r}"})
             return ""
-        return text(value)
+        return "" if path_identity and path_identity.search(value) else value
 
     def project(row):
         return {"row_id": row["row_id"], "file": location(row.get("file")),
@@ -1377,16 +1389,30 @@ def anonymous_projection(seats, rows, rdir, tree, base, models):
     return project, text, location
 
 
+def claim_prompt_tools(rdir, task):
+    # Append outside the interpolated data. The generic helper searches for an
+    # answer marker that may occur inside untrusted claim text.
+    tools = run_text(rdir, "tools.md")
+    return task + ("\n\nTOOLS AVAILABLE FOR THIS PROJECT:\n" + tools if tools else "")
+
+
+def merge_prompt_fits(task, window):
+    # For these byte-based tokenizers, use one token per UTF-8 byte as a
+    # worst-case bound, not an average ratio. The full #869-shaped prompt fits
+    # Terra without relying on compression. Leave 20% for runtime overhead and
+    # responses. A missing window cannot establish a known overflow.
+    return type(window) is not int or window <= 0 or 5 * len(task.encode("utf-8")) <= 4 * window
+
+
 def merge_attempt(driver, rows, projected, *, base):
     doc = None if rows else {"claims": []}
     notes = []
     if rows:
         task = claim_render("task-pr-claim-merge.md", buckets=prompt_json(pr_claims.file_buckets(projected)))
-        task = with_tools(driver.rdir, task + "\n\n" + _READ_ONLY)
+        task = claim_prompt_tools(driver.rdir, task + "\n\n" + _READ_ONLY)
         spec = driver.state["seats"][MERGER]
         window = spec.get("context_window") or spec.get("window")
-        # Conservative byte ceiling plus room for independent reads and output.
-        if type(window) is int and window > 0 and len(task.encode()) > window * 0.8:
+        if not merge_prompt_fits(task, window):
             notes.append(f"merge prompt exceeds the safe input budget for the {window}-token context window")
         else:
             key = driver.add("merge", "merge", MERGER, task)
@@ -1408,7 +1434,7 @@ def merge_attempt(driver, rows, projected, *, base):
                      (base and safe_read_path(base, file) is None)):
             file, line = "", 0
         if (claim["file"], claim["line"]) != (file, line):
-            notes.append(f"{claim['id']}: using its representative's checked location")
+            driver.friction("merge-location", f"{claim['id']}: using its representative's checked location", MERGER)
             claim.update(file=file, line=line)
     for note in notes:
         driver.friction("merge-fallback", note, MERGER)
@@ -1425,7 +1451,7 @@ def canonical_task(rdir, claim, members, lenses, base, redact, location):
     rules = ("Base comparison enabled. Use frozen base_tree/ and tree/; trace changed callers even if the "
              "claimed file is unchanged. For new, moved or deleted code, find the deciding path in each tree."
              if base else "Base comparison disabled. Do not inspect base_tree/ or make a positive verdict.")
-    return with_tools(rdir, claim_render("task-pr-claim-verifier.md", claim=prompt_json(evidence),
+    return claim_prompt_tools(rdir, claim_render("task-pr-claim-verifier.md", claim=prompt_json(evidence),
                                         base_rules=rules, severity_rubric=run_text(rdir, "severity.md"),
                                         quality_rules=quality or "No matched lens rules.") + "\n\n" + _READ_ONLY)
 
@@ -1450,7 +1476,7 @@ def check_lens_claims(driver, claimed, tree, packet, lenses, pool, panel, mappin
         task = claim_render("task-pr-verify-claim.md", lens=c["lens"],
                             lens_prompt=lenses.get(c["lens"], {}).get("prompt") or "(none given)",
                             reason=c["reason"] or "(none given)")
-        task = with_tools(driver.rdir, task + "\n\n" + _READ_ONLY)
+        task = claim_prompt_tools(driver.rdir, task + "\n\n" + _READ_ONLY)
         jobs.append([driver.add(f"checklist-{i:04d}-slot-{n:02d}-try-01", "checklist", s, task, packet,
                                 checklist=i, slot=n, source_families=sorted(source_families))
                      for n, s in enumerate(assigned, 1)])
@@ -1483,19 +1509,23 @@ class ClaimBallot:
         # different children used different routes.
         diversifiers = {**self.raisers, **{f"\0{f}": f for f in self.source_families}}
         available = [s for s in self.pool if s[0] not in self.used and s[0] not in self.raisers]
-        preferred = [s for s in available if s[1] == prefer]
+        preferred = [s for s in available if s[1] == prefer and
+                     (opposite in (None, "unknown") or s[1] != opposite)]
         return pr_claims.choose_verifier(preferred or self.pool, diversifiers, self.used,
                                          cross_family=self.cfg["cross_family"], opposite_of=opposite)
+
+    def opposite_for(self, ordinal):
+        if ordinal != 2 or not self.cfg["cross_family"]:
+            return None
+        first = self.slots[0]
+        job = self.last_job(first) or {}
+        return job.get("family") or job.get("planned_family") or first["desired_family"]
 
     def add_slots(self, count):
         keys = []
         while len(self.slots) < count:
             ordinal = len(self.slots) + 1
-            opposite = None
-            if ordinal == 2 and self.cfg["cross_family"]:
-                first = self.slots[0]
-                job = self.last_job(first) or {}
-                opposite = job.get("family") or first.get("desired_family")
+            opposite = self.opposite_for(ordinal)
             choice = self.choose(opposite)
             slot = {"slot": ordinal, "jobs": [], "opposite_of": opposite,
                     "desired_family": choice[1] if choice else "unknown"}
@@ -1525,6 +1555,7 @@ class ClaimBallot:
             job = self.last_job(slot)
             if not job or job["status"] != "unavailable":
                 continue
+            slot["opposite_of"] = self.opposite_for(slot["slot"])
             choice = self.choose(slot["opposite_of"], prefer=slot["desired_family"])
             if choice:
                 self.driver.friction("verifier-retry", f"{self.claim} slot {slot['slot']}: "
@@ -1540,6 +1571,7 @@ class ClaimBallot:
         known_sources = self.source_families - {"unknown"}
         provenance_unknown = not known_sources or "unknown" in self.source_families
         for slot in self.slots:
+            slot["opposite_of"] = self.opposite_for(slot["slot"])
             job = self.last_job(slot) or {}
             raw = job.get("vote")
             valid.append(raw)
@@ -1592,7 +1624,8 @@ def run_ballots(driver, canonical, rows, project, redact, location, base, lenses
         ballots.append(ballot)
         driver.state["ballots"][c["id"]] = {"sources": {s: sorted(fs) for s, fs in sources.items()},
                                               "slots": ballot.slots}
-        severity = next((s for s in pr_claims.SEVERITIES[:3] if any(m.get("severity") == s for m in members)), "none")
+        raised = {str(m.get("severity") or "").strip().upper() for m in members}
+        severity = next((s for s in pr_claims.SEVERITIES[:3] if s in raised), "none")
         result.append({"format": pr_claims.FORMAT, **{k: v for k, v in c.items() if k != "fallback"},
                        "sources": pr_claims.claim_sources(members, delivery_of), "raised_by": sorted(raisers),
                        "raised_severity": severity})
@@ -1617,13 +1650,11 @@ def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, pa
         raise Fail("pr.json: expected a configuration object")
     mode = run.get("mode", "pr")
     tree = frozen_root(rdir, run, "tree")
-    base = frozen_root(rdir, run, "base_tree") if cfg["compare_base"] else None
-    if base and not run.get("base"):
-        raise Fail("verification requires the recorded base revision for base comparison")
+    base = pr_gather.frozen_claim_base(rdir, run, cfg)
     if (not radir.name.isascii() or not radir.name.isdecimal() or radir.is_symlink() or
             radir.parent != rdir / "review" or not radir.resolve().is_relative_to(rdir.resolve())):
         raise Fail("claim verification requires a numbered review attempt in the run directory")
-    panel, mapping, names = full_claim_panel(prd) if tier == "full" else ([], {}, LITE_VERIFIERS)
+    panel, mapping, names = pr_gather.full_claim_panel(prd) if tier == "full" else ([], {}, LITE_VERIFIERS)
     check_claim_routes(seats, [MERGER, *names])
     pool = [(name, pr_claims.model_family(seats[name]["kind"], seats[name]["model"])) for name in names]
     fan = fanout(prd)
@@ -1652,9 +1683,11 @@ def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, pa
         line_notes = []
         normalized = [normalize(row, line_notes) for row in candidates]
         record_line_notes(rdir, line_notes)
-        for row in normalized:
-            if row.get("file") and any((hc := claim_location_check(tree, row)).values()):
-                driver.friction("hallucination", f"candidate {row['id']}: {hc}")
+        # Review already reported its candidate anchors; lite has no such pass.
+        if tier == "lite":
+            for row in normalized:
+                if row.get("file") and any((hc := claim_location_check(tree, row)).values()):
+                    driver.friction("hallucination", f"candidate {row['id']}: {hc}")
         claimed = prepare_checklist(rdir, checklist, normalized, fan["verify_claims"])
         packet = checklist_read_list(rdir, tier, mode, compare_base=bool(base)) if claimed else []
         outcomes, findings, refuting = check_lens_claims(driver, claimed, tree, packet, lenses,
@@ -1681,6 +1714,8 @@ def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, pa
         st.update(status="done", summary=summary)
         pending = vdir / "verdicts.jsonl.tmp"
         pr_review.write_jsonl(pending, votes)
+        with pending.open("rb") as fh:
+            os.fsync(fh.fileno())
         driver.save()
         pending.replace(vdir / "verdicts.jsonl")
     except BaseException as exc:

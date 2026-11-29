@@ -29,6 +29,7 @@ GATHER_TIMEOUT = 1200       # one seat, one answer
 CONTEXT_BUDGET_TOKENS = 20_000   # what the gather seat may spend on context ranges
 CONTEXT_FRACTION = 0.6      # share of a seat's window the packet may take before it blocks
 MERGE_SEAT = "review-merge:merge"
+_CLAIM_SEAT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?")
 CLAIM = ".gather.lock"      # this stage's in-progress marker on disk
 
 # A path with any of these is a glob to the daemon's pre-fill reader, which runs
@@ -201,6 +202,64 @@ def full_verify_config(pjson, mode):
         return pr_claims.verify_config(pjson, "full", mode)
     except ValueError as e:
         raise Fail(f"pr.json: {e}") from e
+
+
+def full_claim_panel(prd):
+    panel, mapping = prd.get("panel"), prd.get("verifiers")
+    if not isinstance(panel, list) or not panel or not all(
+            isinstance(s, str) and _CLAIM_SEAT_NAME.fullmatch(s) for s in panel):
+        raise Fail("pr.json: panel must contain valid preset names")
+    if len(set(panel)) != len(panel):
+        raise Fail("pr.json: duplicate panel seat")
+    if not isinstance(mapping, dict) or set(mapping) != set(panel) or not all(
+            isinstance(s, str) and _CLAIM_SEAT_NAME.fullmatch(s) for s in mapping.values()):
+        raise Fail("pr.json: verifiers must map each panel seat to a valid verifier preset")
+    pool = [mapping[s] for s in panel]
+    if len(set(pool)) != len(pool):
+        raise Fail("pr.json: distinct verifier seats are required")
+    if MERGE_SEAT in panel or MERGE_SEAT in pool:
+        raise Fail(f"pr.json: {MERGE_SEAT} is reserved for the claim merge")
+    return panel, mapping, pool
+
+
+def frozen_claim_base(rdir, run, cfg, manifest=None):
+    """Fail before spending if a comparison promised by the policy cannot run."""
+    if not cfg["compare_base"]:
+        return None
+    path = rdir / "base_tree"
+    pinned = run.get("base_tree")
+    if (not path.is_dir() or path.is_symlink() or
+            (pinned and (not isinstance(pinned, str) or (rdir / pinned).resolve() != path.resolve()))):
+        raise Fail("verification requires a frozen base_tree/ in the run directory")
+    base = run.get("base")
+    if not isinstance(base, str) or not base.strip():
+        raise Fail("verification requires the recorded base revision for base comparison")
+    if manifest is not None and manifest.get("base") != base:
+        raise Fail("packet manifest does not match the recorded base revision; gather a new run")
+    return path
+
+
+def frozen_verify_snapshot(manifest, cfg, *, allow_legacy=False):
+    """Distinguish a legacy packet from a partial or drifted verification snapshot."""
+    if not isinstance(manifest, dict):
+        raise Fail("packet manifest must be an object")
+    seats = manifest.get("seats", {})
+    if cfg is not None and not isinstance(seats, dict):
+        raise Fail("packet manifest has no seat policy; gather a new run")
+    marked = "verify" in manifest or (isinstance(seats, dict) and MERGE_SEAT in seats)
+    if not marked and (allow_legacy or cfg is None):
+        return None
+    if cfg is None or json.dumps(manifest.get("verify"), sort_keys=True) != json.dumps(cfg, sort_keys=True):
+        raise Fail("packet manifest does not match full verify config; gather a new run")
+    if MERGE_SEAT not in seats:
+        raise Fail("packet manifest has no merge seat policy; gather a new run")
+    return seats
+
+
+def match_frozen_seats(live, frozen):
+    for name, spec in live.items():
+        if spec != frozen.get(name):
+            raise Fail(f"preset {name} does not match the packet manifest; gather a new run")
 
 
 def require_direct_model(model, what, *, kind=None):
@@ -640,6 +699,8 @@ def build_packet(rk, home, rdir, *, lens_generic, model=None):
     cfg = full_verify_config(pjson, mode)
     seats = None
     if cfg is not None:
+        frozen_claim_base(rdir, run, cfg)
+        full_claim_panel(pjson)
         fanout(pjson, str(rdir / "project" / "pr.json"))
         seats = seat_presets(rk, pjson, claim_verify=True)
         if model is not None:
@@ -876,11 +937,13 @@ def estimate(rk, rdir, manifest):
             "assumed_claims": assumed_claims,
             "baseline_votes_per_claim": baseline,
             "baseline_vote_target": assumed_claims * baseline,
+            "baseline_unfilled_at_pool_size": assumed_claims * baseline - sum(baseline_seats.values()),
             "baseline_votes_by_seat": dict(baseline_seats),
             "escalate_on": cfg["escalate"],
             "escalate_to": cfg["escalate_to"],
             "additional_votes_if_all_qualify": assumed_claims * (escalated - baseline),
             "additional_votes_by_seat": dict(extra_seats),
+            "additional_unfilled_at_pool_size": assumed_claims * (escalated - baseline) - sum(extra_seats.values()),
             "additional_fundi_usd_at_caps": extra_usd,
             "additional_claude_input_tokens": total * extra_claude,
         }

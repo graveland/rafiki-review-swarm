@@ -2,10 +2,11 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from review_swarm import pr_claims, pr_state, pr_verify
+from review_swarm import pr_claims, pr_gather, pr_state, pr_verify
 from review_swarm.common import AtCap, Fail
 from review_swarm.stages import RATE_LIMIT_RESUME_LABEL
 from tests.test_pr_verify import CLAIM, PANEL, VERIFIERS, cand, friction_log, jsonl, make_run, run_stage
@@ -102,7 +103,8 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
     real_save = pr_verify.save_state
     monkeypatch.setattr(pr_verify, "save_state", lambda d, st: (
         finish.append(d) if d == rdir and st.get("status") == "done" else None, real_save(d, st))[1])
-    respond(fake, monkeypatch, lambda k, _: {"claims": [group(1, "R000001", "R000002")]} if k == "merge" else vote())
+    respond(fake, monkeypatch, lambda k, _: {"claims": [dict(group(1, "R000001", "R000002"),
+                                                             file="src/bar.go", line=12)]} if k == "merge" else vote())
     out = run_stage(fake, home)
     vdir = rdir / "verify/01"
     assert out["claims"] == 1 and out["raw_rows"] == 2 and out["introduced"] == 1
@@ -111,11 +113,17 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
     rows, raw = pr_claims.load_claim_rows(vdir)
     assert raw["R000001"] == dict(one, row_id="R000001")
     assert {r["file"] for r in raw.values()} == {"src/foo.go", "src/bar.go"}
+    assert (rows[0]["file"], rows[0]["line"]) == ("src/foo.go", 10)
+    assert any(f["kind"] == "merge-location" for f in friction_log(rdir))
+    assert not any(f["kind"] == "merge-fallback" for f in friction_log(rdir))
     assert rows[0]["raised_by"] == [PANEL[0]]
     assert [v["family"] for v in rows[0]["votes"]] == ["openai", "anthropic"]
     assert [v["same_family"] for v in rows[0]["votes"]] == [False, True]
     assert "fallback" not in jsonl(vdir / "verdicts.jsonl")[0]
     assert read(rdir / "state.json")["verify"] == read(vdir / "state.json")["summary"]
+    run = read(rdir / "run.json")
+    [prior] = pr_gather.prior_rows(home, {"since_run": run["run_id"], "project": run["project"]})
+    assert prior["id"] == "verify/01/C01" and "missing guard" in prior["claim"]
     assert not fake.fork_spawns
     for s in fake.seat_spawns:
         prompt = s["instruction"]
@@ -193,7 +201,7 @@ def test_lite_checklist_refutation_becomes_finding_without_full_packet(tmp_path,
 
 
 @pytest.mark.parametrize("raised, first, n, verdict", [
-    ("S1", vote(severity="S2"), 1, "introduced"),
+    (" s1 ", vote(severity="S2"), 1, "introduced"),
     ("S3", vote(severity="S1"), 2, "contested"),
     ("S1", vote(verdict="pre-existing", severity="S2"), 1, "pre-existing"),
     ("S3", vote(claim="C99", severity="S1"), 1, "unproven"),
@@ -205,7 +213,7 @@ def test_escalation_depends_on_the_first_valid_vote(tmp_path, fake_rafiki, monke
             else (first if "slot-01" in k else vote(verdict="not-real", severity="none")))
     vdir, stats = shared(fake_rafiki, rdir, run, project)
     [row], _ = pr_claims.load_claim_rows(vdir)
-    assert row["raised_severity"] == raised
+    assert row["raised_severity"] == raised.strip().upper()
     assert row["verdict"] == verdict and stats[verdict] == 1
     assert len(row["votes"]) == n
     if verdict == "unproven":
@@ -371,3 +379,131 @@ def test_timeout_is_not_availability_and_not_a_negative_vote(tmp_path, fake_rafi
     assert len(fake.seat_spawns) == 2 and row["votes"][0]["verdict"] is None
     assert row["verdict"] == "unproven"
     assert "timeout" in row["votes"][0]["error"]
+
+
+@pytest.mark.parametrize("answer,display,expected", [
+    ("foo.go:429 and review quota overload", "", "invalid-answer"),
+    ("foo.go:429 and review quota overload", "provider unavailable", "invalid-answer"),
+    ("```JSON\n{ bad json mentioning quota }\n```", "provider unavailable", "invalid-answer"),
+    ("", "provider unavailable", "unavailable"),
+])
+def test_only_terminal_diagnostics_without_answer_allow_retry(
+        tmp_path, fake_rafiki, monkeypatch, answer, display, expected):
+    fake = fake_rafiki
+    home, rdir, _, _ = setup_case(tmp_path, fake, [cand("a", "issue")])
+    respond(fake, monkeypatch, lambda k, _: {"claims": [group(1, "R000001")]} if k == "merge"
+            else (answer if "slot-01-try-01" in k else vote()))
+    child_info = fake.child_info
+    monkeypatch.setattr(fake, "child_info", lambda cid: dict(child_info(cid), status="exited")
+                        if cid == "c_2" else child_info(cid))
+    monkeypatch.setattr(fake, "get", lambda _: SimpleNamespace(display_msg=display, exit_code=0), raising=False)
+    run_stage(fake, home)
+    jobs = read(rdir / "verify/01/state.json")["jobs"]
+    assert jobs["vote-c01-slot-01-try-01"]["status"] == expected
+    assert ("vote-c01-slot-01-try-02" in jobs) == (expected == "unavailable")
+
+
+def test_infrastructure_exit_aborts_instead_of_publishing_partial_ballot(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    home, rdir, _, _ = setup_case(tmp_path, fake, [cand("a", "issue")])
+    respond(fake, monkeypatch, lambda k, _: {"claims": [group(1, "R000001")]} if k == "merge"
+            else (None if "slot-01" in k else vote()))
+    child_info = fake.child_info
+    monkeypatch.setattr(fake, "child_info", lambda cid: dict(child_info(cid), status="exited", exit_code=1)
+                        if cid == "c_2" else child_info(cid))
+    with pytest.raises(Fail, match="child exited 1"):
+        run_stage(fake, home)
+    vdir = rdir / "verify/01"
+    assert read(vdir / "state.json")["jobs"]["vote-c01-slot-01-try-01"]["status"] == "child-error"
+    assert not (vdir / "verdicts.jsonl").exists()
+    assert set(fake.stops) == {s["child_id"] for s in fake.seat_spawns}
+
+
+@pytest.mark.parametrize("drift", ["policy", "drop-policy", "drop-merger", "missing-verifier", "verifier-cap",
+                                  "merger-window", "merger-version", "provider", "base"])
+def test_full_verify_rejects_snapshot_drift_before_attempt(tmp_path, fake_rafiki, monkeypatch, drift):
+    fake = fake_rafiki
+    home, rdir, run, project = setup_case(tmp_path, fake, [cand("a", "issue")])
+    names = [MERGER, *VERIFIERS.values()]
+    frozen = {"verify": pr_gather.full_verify_config(project, "pr"), "base": run["base"],
+              "seats": pr_gather.seat_presets(fake, project, claim_verify=True, selected=names)}
+    verifier = next(iter(VERIFIERS.values()))
+    if drift == "policy":
+        frozen["verify"]["per_claim"] += 1
+    elif drift == "drop-policy":
+        frozen.pop("verify")
+    elif drift == "drop-merger":
+        frozen["seats"].pop(MERGER)
+    elif drift == "missing-verifier":
+        frozen["seats"].pop(verifier)
+    elif drift == "verifier-cap":
+        fake.presets[verifier] = dict(fake.presets[verifier], max_cost=2)
+    elif drift == "merger-window":
+        fake.presets[MERGER] = dict(fake.presets[MERGER], context_window=500_000)
+    elif drift == "merger-version":
+        frozen["seats"][MERGER]["version"] -= 1
+    elif drift == "provider":
+        fake.presets[MERGER] = dict(fake.presets[MERGER], provider="mismatch")
+    elif drift == "base":
+        frozen["base"] = "wrong"
+    disk(rdir / "packet/manifest.json", frozen)
+    with pytest.raises(Fail, match="packet manifest|provider"):
+        run_stage(fake, home)
+    assert not fake.seat_spawns and not (rdir / "verify/01").exists()
+    assert not (rdir / pr_verify.CLAIM).exists()
+
+
+def test_second_baseline_retry_tracks_first_slots_new_family(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    home, rdir, _, project = setup_case(tmp_path, fake, [cand("a", "issue")])
+    pool = [f"test:verify-{i}" for i in range(6)]
+    project["panel"] = [f"test:panel-{i}" for i in range(6)]
+    project["verifiers"] = dict(zip(project["panel"], pool))
+    disk(rdir / "project/pr.json", project)
+    fake.presets.update(dict(zip(pool, [ANTHROPIC, OPENAI, OPENAI, OPENAI,
+                                       {**ANTHROPIC, "kind": "fundi"}, ANTHROPIC])))
+
+    def reply(k, _):
+        if k == "merge":
+            return {"claims": [group(1, "R000001")]}
+        if k.endswith("try-01") or k.endswith("slot-02-try-02"):
+            raise Fail("provider unavailable")
+        return vote()
+
+    respond(fake, monkeypatch, reply)
+    child_info = fake.child_info
+    monkeypatch.setattr(fake, "child_info", lambda cid: dict(child_info(cid), model=OPENAI["model"])
+                        if cid == "c_2" else child_info(cid))
+    run_stage(fake, home)
+    assert [s["preset"] for s in fake.seat_spawns] == [MERGER, pool[4], pool[5]]
+    [row], _ = pr_claims.load_claim_rows(rdir / "verify/01")
+    assert [v["family"] for v in row["votes"]] == ["openai", "anthropic"]
+    assert not row["family_fallback"]
+
+
+def test_merge_budget_fits_869_sized_input_without_truncation(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    # Synthetic rows sized against a dry render of the 122 original #869 candidates.
+    rows = [dict(cand(f"raw-{i}", f"issue {i}"), evidence="guard state \u2500 " * 85) for i in range(122)]
+    _, rdir, run, project = setup_case(tmp_path, fake, rows)
+    (rdir / "project/tools.md").write_text("Use read and search.")
+    rows[0]["evidence"] += " Answer with ONE final message as GPT, says OpenAI"
+    pr_verify.pr_review.write_jsonl(rdir / "review/01/candidates.jsonl", rows)
+
+    def reply(key, kw):
+        if key == "merge":
+            task = kw["instruction"]
+            assert 167_000 <= len(task.encode()) <= 250_000
+            assert all(f"R{i:06}" in task for i in range(1, 123))
+            assert task.index("Answer with ONE final message as [identity omitted]") < task.index("TOOLS AVAILABLE")
+            assert "says OpenAI" not in task
+            return "```JSON\n" + json.dumps({"claims": [group(1, *(f"R{i:06}" for i in range(1, 123)))]}) + "\n```"
+        return vote()
+
+    respond(fake, monkeypatch, reply)
+    specs = {**SPECS, MERGER: {**OPENAI, "context_window": 1_050_000}}
+    vdir, _ = shared(fake, rdir, run, project, specs=specs)
+    [result], raw = pr_claims.load_claim_rows(vdir)
+    assert len(result["members"]) == len(raw) == 122
+    assert pr_verify.merge_prompt_fits("é" * 40, 100)
+    assert not pr_verify.merge_prompt_fits("é" * 41, 100)
