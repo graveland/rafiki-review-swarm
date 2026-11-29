@@ -24,14 +24,17 @@ not a claim: it is checked against the candidates, and one this seat raised no
 finding for is an instruction breach, not a free pass past every attack.
 """
 
+from collections import Counter, defaultdict, deque
+from contextlib import suppress
+from pathlib import Path
 import json
 import os
 import re
 import sys
 import time
 
-from . import analysis, pr_review
-from .common import AtCap, Fail, fanout, last_json_block, now_iso, render_prompt
+from . import analysis, pr_claims, pr_review
+from .common import AtCap, Fail, PROMPTS, fanout, last_json_block, now_iso, render_prompt
 from .pr_state import (
     append_friction,
     friction_attempt,
@@ -40,9 +43,9 @@ from .pr_state import (
     save_state,
 )
 from .presets import live_seat, seat_kind
-from .rafiki_io import answer_with_json
+from .rafiki_io import answer_with_json, prefill_read
 from .runs import next_attempt, run_cwd, run_text, with_tools
-from .stages import AT_CAP, child_metrics, model_labels, settled
+from .stages import AT_CAP, child_metrics, clock_expired, model_labels, settled
 
 # The only checklist answer that is not a claim, and the canonical spelling of
 # the one that is. Anything else is still a claim (an answer that is neither is
@@ -434,7 +437,7 @@ def backed_lenses(candidates: list[dict]) -> set[tuple[str, str]]:
 
 
 def refutation(lens: str, seat: str, reasoning: str, finding,
-               notes: list | None = None) -> tuple[dict, str | None]:
+               notes: list | None = None, *, preserve_raw=False) -> tuple[dict, str | None]:
     """The finding a refuted claim yields, and the friction note when the verifier
     owed one and did not give it.
 
@@ -447,8 +450,13 @@ def refutation(lens: str, seat: str, reasoning: str, finding,
     unnormalized, so it is where an absent line is still visible.
     """
     if isinstance(finding, dict):
-        return normalize({**finding, "raised_by": seat, "source": f"claim:{lens}", "concern": lens},
-                         notes=notes), None
+        raw = {**finding, "raised_by": seat, "source": f"claim:{lens}", "concern": lens}
+        normalized = normalize(raw, notes=notes)
+        if preserve_raw:
+            if "id" in raw and not isinstance(raw["id"], str):
+                raw["reported_id"] = raw.pop("id")
+            return {"id": normalized["id"], **raw}, None
+        return normalized, None
     text = str(reasoning or "").strip()
     found = normalize({"title": f"{lens}: refuted with no finding (lens unanswered)",
                        "category": "quality", "file": "", "line": 0, "severity": "S3",
@@ -596,14 +604,152 @@ def stage_verify_pr(rk, home, args) -> dict:
     try:
         return verify_run(rk, args, rdir, run, state)
     except BaseException as e:
-        leave_verify_failed(rdir, state, e)
+        try:
+            leave_verify_failed(rdir, state, e)
+        except Exception as record_error:
+            print(f"warning: could not record verification failure: {record_error}", file=sys.stderr)
         raise
     finally:
         release_verify(rdir, claim)
 
 
+def prepare_checklist(rdir, checklist, candidates, enabled):
+    backed = backed_lenses(candidates)
+    claimed = []
+    for n, c in enumerate(checklist, 1):
+        if not isinstance(c, dict):
+            append_friction(rdir, {"seat": "", "kind": "instruction-breach",
+                                   "note": f"checklist row {n} is not an object ({c!r}); no claim was read "
+                                           f"from it"})
+            continue
+        kind, canonical = claim_answer(c.get("answer"))
+        lens = str(c.get("lens") or "").strip()
+        raised_by = str(c.get("raised_by") or "")
+        if kind == FINDINGS:
+            # A "findings" answer is not a claim verifiers can attack: it says this
+            # seat raised a finding for this lens, and it is honest only when a
+            # candidate backs that (its own finding, naming the lens). With no
+            # backing the seat answered a lens it did not review, which is an
+            # instruction breach naming the seat and the lens, never a finding
+            # synthesized out of nothing.
+            if (raised_by, lens) not in backed:
+                append_friction(rdir, {"seat": raised_by, "kind": "instruction-breach",
+                                       "note": f"lens {lens or '(none named)'}: answered findings with no "
+                                               f"finding raised for it; nothing backs the answer"})
+            continue
+        if kind != "claim":
+            continue
+        if not canonical:
+            append_friction(rdir, {"seat": raised_by, "kind": "instruction-breach",
+                                   "note": f"lens {lens}: checklist answer {c.get('answer')!r} is neither "
+                                           f"\"{FINDINGS}\" nor \"{NOTHING}\"; treated as a claim"})
+        # Unverified, a claim stays in checklist.jsonl as the seat's answer;
+        # verifying it is the widening verify_claims turns on.
+        if enabled:
+            claimed.append({"lens": lens, "reason": claim_reason(c), "raised_by": raised_by})
+
+    return claimed
+
+
+def checklist_results(rdir, tree, claimed, jobs, *, preserve_raw=False):
+    claim_rows, refuted_findings = [], []
+    for i, c in enumerate(claimed):
+        votes, new = [], []
+        for job in jobs[i]:
+            v = job.get("vote") or {}
+            holds = v.get("holds")
+            votes.append({"seat": job["seat"], "holds": holds if isinstance(holds, bool) else None,
+                          "reasoning": str(v.get("reasoning") or "")})
+            if v and not isinstance(holds, bool):
+                # A vote that parsed but carries no boolean is a contract breach,
+                # and one friction line is what keeps it from being silent.
+                append_friction(rdir, {"seat": job["seat"], "kind": "instruction-breach",
+                                       "note": f"claim:{c['lens']}: vote from {job['seat']} has "
+                                               f"holds={holds!r}, not true/false; the claim stays incomplete"})
+            if holds is False:
+                line_notes = []
+                found, note = refutation(c["lens"], job["seat"], v.get("reasoning"), v.get("finding"),
+                                         notes=line_notes, preserve_raw=preserve_raw)
+                if note:
+                    append_friction(rdir, {"seat": job["seat"], "kind": "instruction-breach", "note": note})
+                record_line_notes(rdir, line_notes, seat=job["seat"])
+                if found.get("file"):
+                    # A synthesized refutation has no location by design, so only a
+                    # located finding is worth a reference check.
+                    hc = (claim_location_check(tree, normalize(found)) if preserve_raw
+                          else analysis.hallucination_checks(tree, found))
+                    if hc.get("unsafe_path") or hc.get("file_missing") or hc.get("line_out_of_range"):
+                        append_friction(rdir, {"seat": job["seat"], "kind": "hallucination",
+                                               "note": f"claim:{c['lens']} -> {found.get('file')}:"
+                                                       f"{found.get('line')} {json.dumps(hc, sort_keys=True)}"})
+                new.append(found)
+        # Any holds=false is a refutation, whatever shape the answer came in: the
+        # claim is refuted, never "incomplete", because a child answered it and
+        # could not ground its "nothing".
+        outcome = "refuted" if new else ("holds" if votes and all(v["holds"] is True for v in votes)
+                                         else "incomplete")
+        refuted_findings += new
+        claim_rows.append({"key": f"claim:{i:02d}:{c['lens']}", "lens": c["lens"], "raised_by": c["raised_by"],
+                           "reason": c["reason"], "verdict": outcome, "votes": votes, "findings": new})
+
+    return claim_rows, refuted_findings
+
+
+def run_verify_jobs(rk, order, spawn, collect, children, parallel, timeout, check_stop):
+    """Run one bounded batch. A cap refusal does not consume a dispatch."""
+    queue, pending = deque(order), {}
+    check_stop()
+    while queue or pending:
+        check_stop()
+        while queue and len(pending) < parallel:
+            check_stop()
+            key = queue.popleft()
+            cid = spawn(key)
+            if cid is AT_CAP:
+                if not pending:
+                    raise Fail("spawn refused at the subtree's live-children cap with nothing of ours "
+                               "running; launch grants max_children, or stop what holds the slots")
+                queue.appendleft(key)
+                break
+            if cid:
+                pending[cid] = children[cid]
+        collected = False
+        for cid, ch in list(pending.items()):
+            if (got := settled(rk, cid, ch, timeout)) is not None:
+                collect(cid, *got)
+                del pending[cid]
+                collected = True
+        if pending and not collected:
+            time.sleep(3)
+    check_stop()
+
+
 def verify_run(rk, args, rdir, run, state) -> dict:
     prd = pr_review.read_json(rdir / "project" / "pr.json", "pr config")
+    if not isinstance(prd, dict):
+        raise Fail("pr.json: expected a configuration object")
+    try:
+        cfg = pr_claims.verify_config(prd, "full", run.get("mode"))
+    except ValueError as exc:
+        raise Fail(f"pr.json: {exc}") from exc
+    if cfg is not None:
+        if getattr(args, "model", None):
+            raise Fail("--model is not supported for claim verification; configure verifier presets instead")
+        _, _, pool = full_claim_panel(prd)
+        if getattr(args, "review", None) and not re.fullmatch(r"[0-9]+", str(args.review)):
+            raise Fail("--review must name a numbered review attempt")
+        radir = review_attempt(rdir, getattr(args, "review", None))
+        historical = optional_object(rdir / "packet" / "manifest.json").get("seats") or {}
+        seats = {**historical, **live_claim_specs(rk, [MERGER, *pool])}
+        vdir, summary = run_claim_attempt(
+            rk, rdir, run, radir, tier="full", cfg=cfg, seats=seats, delivery_of={},
+            parallel=args.parallel, timeout=getattr(args, "timeout", 1800),
+            check_stop=getattr(args, "check_stop", None) or (lambda: None))
+        state.update(status="done", verify=summary)
+        state.pop("verify_in_progress", None)
+        save_state(rdir, state)
+        print(f"verify-pr {vdir.name}: {summary['claims']} canonical claims; inspect {vdir}/verdicts.jsonl")
+        return {"stage": "verify-pr", "run": run["run_id"], **summary}
     panel = [str(s) for s in pr_review.as_list(prd, "panel")]
     if not isinstance(prd.get("verifiers"), dict):
         raise Fail(f"{rdir / 'project' / 'pr.json'}: verifiers must map each panel seat to a verifier seat")
@@ -644,39 +790,7 @@ def verify_run(rk, args, rdir, run, state) -> dict:
     # The claim jobs first: a refuted claim becomes a finding, and findings are
     # clustered and verified in this same attempt, so the pool being clustered is
     # not known until the claims have answered.
-    backed = backed_lenses(candidates)
-    claimed = []
-    for n, c in enumerate(checklist, 1):
-        if not isinstance(c, dict):
-            append_friction(rdir, {"seat": "", "kind": "instruction-breach",
-                                   "note": f"checklist row {n} is not an object ({c!r}); no claim was read "
-                                           f"from it"})
-            continue
-        kind, canonical = claim_answer(c.get("answer"))
-        lens = str(c.get("lens") or "").strip()
-        raised_by = str(c.get("raised_by") or "")
-        if kind == FINDINGS:
-            # A "findings" answer is not a claim verifiers can attack: it says this
-            # seat raised a finding for this lens, and it is honest only when a
-            # candidate backs that (its own finding, naming the lens). With no
-            # backing the seat answered a lens it did not review, which is an
-            # instruction breach naming the seat and the lens, never a finding
-            # synthesized out of nothing.
-            if (raised_by, lens) not in backed:
-                append_friction(rdir, {"seat": raised_by, "kind": "instruction-breach",
-                                       "note": f"lens {lens or '(none named)'}: answered findings with no "
-                                               f"finding raised for it; nothing backs the answer"})
-            continue
-        if kind != "claim":
-            continue
-        if not canonical:
-            append_friction(rdir, {"seat": raised_by, "kind": "instruction-breach",
-                                   "note": f"lens {lens}: checklist answer {c.get('answer')!r} is neither "
-                                           f"\"{FINDINGS}\" nor \"{NOTHING}\"; treated as a claim"})
-        # Unverified, a claim stays in checklist.jsonl as the seat's answer;
-        # verifying it is the widening verify_claims turns on.
-        if fan["verify_claims"]:
-            claimed.append({"lens": lens, "reason": claim_reason(c), "raised_by": raised_by})
+    claimed = prepare_checklist(rdir, checklist, candidates, fan["verify_claims"])
 
     claim_keys = []
     for i, c in enumerate(claimed):
@@ -758,78 +872,19 @@ def verify_run(rk, args, rdir, run, state) -> dict:
             append_friction(rdir, {"seat": job["seat"], "kind": "self", "note": str(note)})
 
     def run_jobs(order):
-        """One batch at a time, args.parallel in flight; a spawn refused at the cap is
-        requeued, never counted as a result."""
-        pending = {cid: ch for cid, ch in st["children"].items()
-                   if not ch["collected"] and ch["job"] in set(order)}
-        queue = [k for k in order if not st["jobs"][k]["done"]
-                 and not any(ch["job"] == k for ch in st["children"].values())]
-        while queue or pending:
-            while queue and len(pending) < args.parallel:
-                key = queue.pop(0)
-                cid = spawn_job(key)
-                if cid is AT_CAP:
-                    if not pending:
-                        raise Fail("spawn refused at the subtree's live-children cap with nothing of ours "
-                                   "running; launch grants max_children, or stop what holds the slots")
-                    queue.insert(0, key)
-                    break  # wait for a running child to settle
-                if cid:
-                    pending[cid] = st["children"][cid]
-            for cid in list(pending):
-                ch = pending[cid]
-                got = settled(rk, cid, ch, timeout)
-                if got is None:
-                    continue
-                collect(cid, *got)
-                save()
-                del pending[cid]
-                j = st["jobs"][ch["job"]]
-                print(f"  {ch['job']}: {json.dumps(j.get('vote'), sort_keys=True)[:120] if j.get('vote') else j.get('error')}")
-            if pending:
-                time.sleep(3)
+        def collect_job(cid, *got):
+            collect(cid, *got)
+            save()
+            j = st["jobs"][st["children"][cid]["job"]]
+            print(f"  {st['children'][cid]['job']}: "
+                  f"{json.dumps(j.get('vote'), sort_keys=True)[:120] if j.get('vote') else j.get('error')}")
+
+        run_verify_jobs(rk, order, spawn_job, collect_job, st["children"], args.parallel, timeout, lambda: None)
 
     run_jobs([k for keys in claim_keys for k in keys])
 
-    claim_rows, refuted_findings = [], []
-    for i, c in enumerate(claimed):
-        votes, new = [], []
-        for key in claim_keys[i]:
-            job = st["jobs"][key]
-            v = job.get("vote") or {}
-            holds = v.get("holds")
-            votes.append({"seat": job["seat"], "holds": holds if isinstance(holds, bool) else None,
-                          "reasoning": str(v.get("reasoning") or "")})
-            if v and not isinstance(holds, bool):
-                # A vote that parsed but carries no boolean is a contract breach,
-                # and one friction line is what keeps it from being silent.
-                append_friction(rdir, {"seat": job["seat"], "kind": "instruction-breach",
-                                       "note": f"claim:{c['lens']}: vote from {job['seat']} has "
-                                               f"holds={holds!r}, not true/false; the claim stays incomplete"})
-            if holds is False:
-                line_notes = []
-                found, note = refutation(c["lens"], job["seat"], v.get("reasoning"), v.get("finding"),
-                                         notes=line_notes)
-                if note:
-                    append_friction(rdir, {"seat": job["seat"], "kind": "instruction-breach", "note": note})
-                record_line_notes(rdir, line_notes, seat=job["seat"])
-                if found.get("file"):
-                    # A synthesized refutation has no location by design, so only a
-                    # located finding is worth a reference check.
-                    hc = analysis.hallucination_checks(tree, found)
-                    if hc.get("file_missing") or hc.get("line_out_of_range"):
-                        append_friction(rdir, {"seat": job["seat"], "kind": "hallucination",
-                                               "note": f"claim:{c['lens']} -> {found.get('file')}:"
-                                                       f"{found.get('line')} {json.dumps(hc, sort_keys=True)}"})
-                new.append(found)
-        # Any holds=false is a refutation, whatever shape the answer came in: the
-        # claim is refuted, never "incomplete", because a child answered it and
-        # could not ground its "nothing".
-        outcome = "refuted" if new else ("holds" if votes and all(v["holds"] is True for v in votes)
-                                         else "incomplete")
-        refuted_findings += new
-        claim_rows.append({"key": f"claim:{i:02d}:{c['lens']}", "lens": c["lens"], "raised_by": c["raised_by"],
-                           "reason": c["reason"], "verdict": outcome, "votes": votes, "findings": new})
+    claim_rows, refuted_findings = checklist_results(
+        rdir, tree, claimed, [[st["jobs"][k] for k in keys] for keys in claim_keys])
 
     clusters = cluster(candidates + refuted_findings)
     units_by_key, jobs_order, index = {}, [], 0
@@ -946,3 +1001,689 @@ def verify_run(rk, args, rdir, run, state) -> dict:
             "clusters": len(verdict_rows), "members": n_members, "claims": len(claim_rows),
             "claim_findings": len(refuted_findings), "children": len(st["children"]), **counts,
             "buckets": buckets}
+
+
+MERGER = "review-merge:merge"
+LITE_VERIFIERS = ("review-lite:verify-claude", "review-lite:verify-gpt")
+_SEAT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?")
+_AVAILABILITY = re.compile(
+    r"\b(?:quota|rate[ -]limit(?:ed)?|429|529|overload(?:ed)?|provider (?:failure|error|unavailable)|"
+    r"budget (?:cap|exhausted)|(?:model|provider) (?:is )?not available)\b", re.IGNORECASE)
+_READ_ONLY = (
+    "Use only read and search. Never execute repository code, tests, builds, or reproductions. "
+    "Read only the run's frozen evidence in tree/ and, when enabled, base_tree/. "
+    "Resolve paths inside those roots; do not follow escaping symlinks or inspect other revisions. "
+    "Codescan may locate symbols, but quotations and findings must come from the frozen trees. "
+    "Do not request or inspect other review or verification attempts or calibration answers."
+)
+
+
+def full_claim_panel(prd):
+    panel, mapping = prd.get("panel"), prd.get("verifiers")
+    if not isinstance(panel, list) or not panel or not all(
+            isinstance(s, str) and _SEAT_NAME.fullmatch(s) for s in panel):
+        raise Fail("pr.json: panel must contain valid preset names")
+    if len(set(panel)) != len(panel):
+        raise Fail("pr.json: duplicate panel seat")
+    if not isinstance(mapping, dict) or set(mapping) != set(panel) or not all(
+            isinstance(s, str) and _SEAT_NAME.fullmatch(s) for s in mapping.values()):
+        raise Fail("pr.json: verifiers must map each panel seat to a valid verifier preset")
+    pool = [mapping[s] for s in panel]
+    if len(set(pool)) != len(pool):
+        raise Fail("pr.json: distinct verifier seats are required")
+    return panel, mapping, pool
+
+
+def optional_object(path):
+    if not path.exists():
+        return {}
+    doc = pr_review.read_json(path, "verification metadata")
+    return doc if isinstance(doc, dict) else {}
+
+
+def live_claim_specs(rk, names):
+    catalog = getattr(rk.c, "list_models", None)
+    windows = {}
+    for row in (catalog() or []) if callable(catalog) else []:
+        get = row.get if isinstance(row, dict) else lambda k, row=row: getattr(row, k, None)
+        windows[get("id")] = get("context_window")
+    out = {}
+    for name in names:
+        live = live_seat(rk, name)
+        if live is None:
+            raise Fail(f"preset {name} not found")
+        spec = (live.get("spec") or live) if isinstance(live, dict) else live
+        get = spec.get if isinstance(spec, dict) else lambda k, spec=spec: getattr(spec, k, None)
+        model = get("model")
+        route = model.split("[", 1)[0] if isinstance(model, str) else None
+        out[name] = {"kind": get("kind") or "fundi", "model": model, "provider": get("provider"),
+                     "version": live.get("version") if isinstance(live, dict) else live.version,
+                     "context_window": get("context_window") or windows.get(route)}
+    return out
+
+
+def check_claim_routes(seats, names):
+    for name in names:
+        spec = seats.get(name) or {}
+        kind, model = spec.get("kind"), spec.get("model")
+        if kind not in ("fundi", "claude") or not isinstance(model, str) or not model.strip():
+            raise Fail(f"preset {name}: verification requires an explicit model and a review seat kind")
+        if "openrouter" in model.lower() or "openrouter" in str(spec.get("provider") or "").lower():
+            raise Fail(f"preset {name}: unsafe verification route {model!r}; OpenRouter is not allowed")
+        route = model.split("[", 1)[0]
+        if not (route.startswith(("gpt/", "gptapi/", "anthropic/")) or
+                (kind == "claude" and route.startswith("claude-"))):
+            raise Fail(f"preset {name}: unsafe verification route {model!r}; use GPT or Anthropic directly")
+        if kind == "claude" and route.startswith(("gpt/", "gptapi/")):
+            raise Fail(f"preset {name}: a Claude seat cannot use a GPT verification route")
+
+
+def frozen_root(rdir, run, name):
+    path = rdir / name
+    pinned = run.get(name)
+    if pinned:
+        pinned = Path(pinned)
+        if not pinned.is_absolute():
+            pinned = rdir / pinned
+    if not path.is_dir() or path.is_symlink() or (pinned and pinned.resolve() != path.resolve()):
+        raise Fail(f"verification requires a frozen {name}/ in the run directory")
+    return path
+
+
+def safe_read_path(root, path):
+    if not isinstance(path, str) or not path or any(c in path for c in ":\\\n\r\x00"):
+        return None
+    rel = Path(path)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        return None
+    candidate = root / rel
+    try:
+        return candidate if candidate.resolve().is_relative_to(root.resolve()) else None
+    except (OSError, RuntimeError):
+        return None
+
+
+def claim_location_check(tree, row):
+    path = safe_read_path(tree, row.get("file"))
+    if path is None:
+        return {"unsafe_path": True}
+    if not path.is_file():
+        return {"file_missing": True}
+    n = path.read_text(errors="replace").count("\n") + 1
+    return {"line_out_of_range": not 1 <= row["line"] <= n}
+
+
+def checklist_read_list(rdir, tier, mode, *, compare_base):
+    if tier == "full":
+        entries = _read(rdir / "packet" / "files.txt").splitlines()
+        if not any(e.strip() for e in entries):
+            raise Fail("packet/files.txt: no packet files")
+    else:
+        entries = ["packet/intent.md"] + (["packet/diff.patch"] if mode in ("pr", "delta") else [])
+    out = []
+    for entry in filter(None, map(str.strip, entries)):
+        spec = prefill_read(entry)
+        if any(c in spec["path"] for c in pr_review.FUNDI_GLOB):
+            continue
+        path = Path(spec["path"])
+        if len(path.parts) < 2 or path.parts[0] not in ("packet", "tree", "base_tree"):
+            continue
+        if path.parts[0] == "base_tree" and not compare_base:
+            continue
+        if path.parts[0] == "packet" and (len(path.parts) != 2 or path.name not in (
+                "intent.md", "diff.patch", "lenses.json", "threads.md", "context.json", "scope.md", "prior.json")):
+            continue
+        root = rdir / path.parts[0]
+        checked = safe_read_path(root, str(Path(*path.parts[1:])))
+        if root.is_symlink() or checked is None or checked.is_symlink() or not checked.is_file():
+            continue
+        if "start" in spec and not 0 < spec["start"] <= spec["end"]:
+            continue
+        out.append(entry)
+    return out
+
+
+def claim_render(name, **fields):
+    """Substitute only placeholders in the template, never in an inserted value."""
+    return re.sub(r"\{([a-z_]+)\}", lambda m: fields.get(m[1], m[0]), (PROMPTS / name).read_text())
+
+
+def prompt_json(doc):
+    return json.dumps(doc, ensure_ascii=True, indent=1).replace("`", r"\u0060")
+
+
+def raising_seats(row):
+    raw = row.get("raised_by")
+    names = [raw] if isinstance(raw, str) else (raw if isinstance(raw, list) else [])
+    return [name for name in names if isinstance(name, str) and name.strip()]
+
+
+def review_provenance(radir, manifest):
+    """Index actual children first, including per-occurrence matches for a shared seat."""
+    state = optional_object(radir / "state.json")
+    recorded = optional_object(radir / "children.json")
+    by_finding, by_seat = defaultdict(set), defaultdict(set)
+    models = set()
+    for path in sorted(radir.glob("*/child.json")):
+        meta = optional_object(path)
+        key = path.parent.name
+        cell = (manifest.get("cells") or {}).get(key) or {}
+        child = recorded.get(key) or {}
+        seat = meta.get("preset") or child.get("seat") or cell.get("seat")
+        if not isinstance(seat, str) or not seat:
+            continue
+        overrides = state.get("model_overrides") or {}
+        model = meta.get("model") or child.get("model") or overrides.get(seat) or state.get("model")
+        if isinstance(model, str) and model:
+            models.add(model)
+        old = (manifest.get("seats") or {}).get(seat) or {}
+        # An explicit actual route takes priority over a Claude kind inherited
+        # from historical policy when the latter cannot describe that route.
+        family = provenance_family(meta.get("kind") or old.get("kind"), model or old.get("model"))
+        by_seat[seat].add(family)
+        result = optional_object(path.parent / "result.json")
+        for finding in pr_review.as_list(result, "findings"):
+            if isinstance(finding, dict):
+                by_finding[seat, normalize(finding)["id"]].add(family)
+
+    def families(row, seat):
+        matches = by_finding.get((seat, normalize(row)["id"])) or by_seat.get(seat)
+        if matches:
+            return matches
+        old = (manifest.get("seats") or {}).get(seat) or {}
+        model = (state.get("model_overrides") or {}).get(seat) or state.get("model") or old.get("model")
+        return {provenance_family(old.get("kind"), model)}
+
+    return families, models
+
+
+def provenance_family(kind, model):
+    family = pr_claims.model_family(None, model)
+    if family != "unknown":
+        return family
+    return pr_claims.model_family(kind, model) if not model or str(model).startswith("claude-") else "unknown"
+
+
+def write_attempt_json(path, doc):
+    path.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+
+
+class ClaimJobs:
+    """Persist job intent, attempts and results; own each child as soon as it spawns."""
+
+    def __init__(self, rk, rdir, vdir, run, state, parallel, timeout, check_stop):
+        self.rk, self.rdir, self.vdir, self.run, self.state = rk, rdir, vdir, run, state
+        self.parallel, self.timeout, self.check_stop = parallel, timeout, check_stop
+        self.jobs, self.children = state["jobs"], state["children"]
+        self.live, self.inputs = {}, {}
+
+    def save(self):
+        save_state(self.vdir, self.state)
+
+    def friction(self, kind, note, seat=""):
+        append_friction(self.rdir, {"seat": seat or "", "kind": kind, "note": note})
+
+    def add(self, key, kind, seat, task, packet=(), **fields):
+        self.jobs[key] = {"kind": kind, "seat": seat, "status": "queued", **fields}
+        self.inputs[key] = (task, packet)
+        jdir = self.vdir / key
+        jdir.mkdir()
+        (jdir / "task.md").write_text(task)
+        (jdir / "prefill.txt").write_text("".join(p + "\n" for p in packet))
+        (jdir / "raw.md").touch()
+        return key
+
+    def fail(self, key, status, error):
+        job = self.jobs[key]
+        job.update(status=status, error=error)
+        (self.vdir / key / "error.txt").write_text(error + "\n")
+        self.friction(status, f"{key}: {error}", job["seat"])
+
+    def spawn(self, key):
+        job = self.jobs[key]
+        task, packet = self.inputs[key]
+        try:
+            cid, sid, delivery = self.rk.spawn_seat(
+                child_name(self.run["run_id"], self.vdir.name, key), preset=job["seat"], cwd=self.rdir,
+                packet_files=list(packet), instruction=task, labels={"review/run": self.run["run_id"],
+                    "review/stage": "verify-pr", "review/attempt": self.vdir.name, "review/job": key})
+        except AtCap:
+            return AT_CAP
+        except Fail as exc:
+            reason = str(getattr(exc.__cause__, "reason", "") or "").replace("_", " ")
+            status = "unavailable" if _AVAILABILITY.search(f"{exc} {reason}") else "spawn-error"
+            self.fail(key, status, str(exc))
+            self.save()
+            if status == "spawn-error" and job["kind"] != "merge":
+                raise
+            return None
+        self.live[cid] = key
+        self.children[cid] = {"job": key, "conversation_id": sid, "spawned_at": time.time(),
+                              "delivery": delivery, "collected": False}
+        job.update(status="running", child_id=cid)
+        self.save()
+        return cid
+
+    def collect(self, cid, info, conv):
+        key = self.live[cid]
+        job, ch, jdir = self.jobs[key], self.children[cid], self.vdir / key
+        metrics = child_metrics(info, conv, set(self.inputs[key][1]))
+        actual = info.get("model")
+        spec = self.state["seats"][job["seat"]]
+        job["family"] = provenance_family(info.get("kind") or spec.get("kind"), actual or spec.get("model"))
+        if "source_families" in job:
+            sources = set(job["source_families"])
+            job["same_family"] = job["family"] != "unknown" and job["family"] in sources
+            job["unknown_provenance"] = not sources or "unknown" in sources or job["family"] == "unknown"
+        metrics.update(kind=info.get("kind") or spec.get("kind"), preset=job["seat"],
+                       delivery=ch["delivery"], wall_s=round(time.time() - ch["spawned_at"], 1))
+        write_attempt_json(jdir / "child.json", metrics)
+        answer = answer_with_json(conv) or ""
+        (jdir / "raw.md").write_text(answer)
+        status = info.get("status")
+        exit_code = info.get("exit_code")
+        timed_out = (self.timeout is not None and clock_expired(ch, self.timeout) and
+                     status != "exited" and (status != "idle" or not answer))
+        diagnostics = " ".join(str(obj.get(k) or "") for obj in (info, conv or {})
+                               for k in ("error", "reason", "exit_reason", "failure", "message"))
+        if status == "exited" and "```json" not in answer:
+            get = getattr(self.rk.c, "get", None)
+            if callable(get) and not _AVAILABILITY.search(diagnostics):
+                # The SDK child summary can carry the terminal display message
+                # even when there is no conversation export or final answer.
+                with suppress(Exception):
+                    child = get(cid)
+                    diagnostics += " " + str(getattr(child, "display_msg", ""))
+                    exit_code = getattr(child, "exit_code", exit_code)
+            diagnostics = (diagnostics + " " + answer).strip()
+        self.rk.stop(cid)
+        del self.live[cid]
+        ch["collected"] = True
+        if status == "exited" and "```json" not in answer and _AVAILABILITY.search(diagnostics):
+            self.fail(key, "unavailable", diagnostics)
+        elif timed_out:
+            self.fail(key, "timeout", "child exceeded the verification timeout without settling")
+        elif status == "exited" and exit_code and "```json" not in answer and job["kind"] != "merge":
+            error = f"{key}: child exited {exit_code} without an answer: {diagnostics}"
+            self.fail(key, "child-error", error)
+            self.save()
+            raise Fail(error)
+        else:
+            try:
+                if not answer:
+                    raise ValueError(f"no final answer (status {status})")
+                result = last_json_block(answer)
+                if not isinstance(result, dict):
+                    raise ValueError("answer is not an object")
+                write_attempt_json(jdir / "response.json", result)
+                if job["kind"] == "vote":
+                    pr_claims.validate_vote(job["claim"], result, compare_base=self.state["config"]["compare_base"])
+            except ValueError as exc:
+                self.fail(key, "invalid-answer", str(exc))
+            else:
+                job.update(status="answered", vote=result)
+                for note in pr_review.as_list(result, "process_notes"):
+                    self.friction("self", str(note), job["seat"])
+        self.save()
+
+    def run_batch(self, order):
+        self.save()
+        run_verify_jobs(self.rk, order, self.spawn, self.collect, self.children,
+                        self.parallel, self.timeout, self.check_stop)
+
+    def abort(self, cause):
+        self.state.update(status="failed", error=f"{type(cause).__name__}: {cause}")
+        for cid, key in self.live.items():
+            try:
+                self.rk.stop(cid)
+            except BaseException as exc:
+                self.children[cid]["stop_error"] = str(exc)
+            self.jobs[key].update(status="aborted", error=str(cause))
+        for key, job in self.jobs.items():
+            if job["status"] in ("queued", "running"):
+                job.update(status="aborted", error=str(cause))
+            if job["status"] == "aborted":
+                with suppress(Exception):
+                    (self.vdir / key / "error.txt").write_text(str(cause) + "\n")
+        with suppress(Exception):
+            self.friction("verify-failed", self.state["error"])
+        with suppress(Exception):
+            self.save()
+
+
+def anonymous_projection(seats, rows, rdir, tree, base, models):
+    identities = {name for row in rows for name in raising_seats(row)} | set(seats)
+    identities.update(models)
+    identities.update(model.split("[", 1)[0] for model in models)
+    identities.update(s["model"].split("[", 1)[0] for s in seats.values() if isinstance(s.get("model"), str))
+    redact = re.compile("|".join(re.escape(x) for x in sorted(identities, key=lambda x: (-len(x), x))))
+
+    def text(value):
+        return redact.sub("[identity omitted]", str(value or ""))
+
+    def location(value):
+        if not value:
+            return ""
+        if safe_read_path(tree, value) is None or (base and safe_read_path(base, value) is None):
+            append_friction(rdir, {"kind": "unsafe-path", "note": f"omitted prompt location {value!r}"})
+            return ""
+        return text(value)
+
+    def project(row):
+        return {"row_id": row["row_id"], "file": location(row.get("file")),
+                "line": max(0, pr_review.int_line(row)), **{k: text(row.get(k)) for k in
+                ("title", "category", "claim", "evidence", "repro", "lens", "concern")}}
+
+    return project, text, location
+
+
+def merge_attempt(driver, rows, projected, *, base):
+    doc = None if rows else {"claims": []}
+    notes = []
+    if rows:
+        task = claim_render("task-pr-claim-merge.md", buckets=prompt_json(pr_claims.file_buckets(projected)))
+        task = with_tools(driver.rdir, task + "\n\n" + _READ_ONLY)
+        spec = driver.state["seats"][MERGER]
+        window = spec.get("context_window") or spec.get("window")
+        # Conservative byte ceiling plus room for independent reads and output.
+        if type(window) is int and window > 0 and len(task.encode()) > window * 0.8:
+            notes.append(f"merge prompt exceeds the safe input budget for the {window}-token context window")
+        else:
+            key = driver.add("merge", "merge", MERGER, task)
+            driver.run_batch([key])
+            job = driver.jobs[key]
+            doc = job.get("vote")
+            if doc is None:
+                notes.append(f"merge did not produce an object: {job.get('error')}")
+    canonical, problems = pr_claims.merge_claims(rows, doc)
+    notes.extend(problems)
+    by_id = {r["row_id"]: r for r in rows}
+    if Counter(m for c in canonical for m in c["members"]) != Counter(r["row_id"] for r in rows):
+        raise Fail("merge failed to partition all evidence occurrences exactly once")
+    for claim in canonical:
+        rep = by_id[claim["representative"]]
+        line = max(0, pr_review.int_line(rep))
+        file = rep.get("file") if isinstance(rep.get("file"), str) else ""
+        if file and (safe_read_path(driver.rdir / "tree", file) is None or
+                     (base and safe_read_path(base, file) is None)):
+            file, line = "", 0
+        if (claim["file"], claim["line"]) != (file, line):
+            notes.append(f"{claim['id']}: using its representative's checked location")
+            claim.update(file=file, line=line)
+    for note in notes:
+        driver.friction("merge-fallback", note, MERGER)
+    write_attempt_json(driver.vdir / "merge.json",
+                       {"format": pr_claims.FORMAT, "rows": rows, "claims": canonical, "notes": notes})
+    return canonical
+
+
+def canonical_task(rdir, claim, members, lenses, base, redact, location):
+    evidence = {k: redact(v) if isinstance(v, str) else v for k, v in claim.items() if k != "fallback"}
+    evidence.update(id=claim["id"], file=location(claim["file"]), member_evidence=members)
+    checks = sorted({str(row.get(k) or "") for row in members for k in ("lens", "concern")})
+    quality = "\n".join(f"{name}: {lenses[name].get('prompt') or ''}" for name in checks if name in lenses)
+    rules = ("Base comparison enabled. Use frozen base_tree/ and tree/; trace changed callers even if the "
+             "claimed file is unchanged. For new, moved or deleted code, find the deciding path in each tree."
+             if base else "Base comparison disabled. Do not inspect base_tree/ or make a positive verdict.")
+    return with_tools(rdir, claim_render("task-pr-claim-verifier.md", claim=prompt_json(evidence),
+                                        base_rules=rules, severity_rubric=run_text(rdir, "severity.md"),
+                                        quality_rules=quality or "No matched lens rules.") + "\n\n" + _READ_ONLY)
+
+
+def check_lens_claims(driver, claimed, tree, packet, lenses, pool, panel, mapping, provenance):
+    jobs, refuting = [], {}
+    tier = driver.state["tier"]
+    families = dict(pool)
+    for i, c in enumerate(claimed, 1):
+        seat = c["raised_by"]
+        source_families = provenance(c, seat)
+        if tier == "full":
+            assigned = assign_verifiers({"key": f"claim:{c['lens']}", "raised_by": [seat] if seat else []},
+                                        panel, mapping, {p: families[mapping[p]] for p in panel})
+        else:
+            others = [(s, f) for s, f in pool if f != "unknown" and f not in source_families]
+            choice = pr_claims.choose_verifier(others, {seat: next(iter(source_families))}, set(),
+                                                cross_family=True) if "unknown" not in source_families else None
+            assigned = [choice[0]] if choice else []
+        if not assigned:
+            driver.friction("verifier-shortfall", f"checklist {i}: no eligible verifier", seat)
+        task = claim_render("task-pr-verify-claim.md", lens=c["lens"],
+                            lens_prompt=lenses.get(c["lens"], {}).get("prompt") or "(none given)",
+                            reason=c["reason"] or "(none given)")
+        task = with_tools(driver.rdir, task + "\n\n" + _READ_ONLY)
+        jobs.append([driver.add(f"checklist-{i:04d}-slot-{n:02d}-try-01", "checklist", s, task, packet,
+                                checklist=i, slot=n, source_families=sorted(source_families))
+                     for n, s in enumerate(assigned, 1)])
+    driver.run_batch([key for keys in jobs for key in keys])
+    outcome, findings = checklist_results(driver.rdir, tree, claimed,
+                                          [[driver.jobs[k] for k in keys] for keys in jobs], preserve_raw=True)
+    for keys, row in zip(jobs, outcome):
+        refuting.update((id(found), driver.jobs[k]["family"]) for found, k in zip(
+            row["findings"], [k for k in keys if (driver.jobs[k].get("vote") or {}).get("holds") is False]))
+    return outcome, findings, refuting
+
+
+def family_assignment_weaker(desired, actual, sources, opposite, cross_family):
+    return desired != "unknown" and (
+        actual == "unknown" or (cross_family and desired not in sources and actual in sources) or
+        (opposite not in (None, "unknown") and desired != opposite and actual == opposite))
+
+
+class ClaimBallot:
+    """Reserve baseline slots by ordinal and never borrow another slot's answer."""
+
+    def __init__(self, driver, claim, task, pool, raisers, source_families):
+        self.driver, self.claim, self.task = driver, claim, task
+        self.pool, self.raisers, self.source_families = pool, raisers, source_families
+        self.cfg = driver.state["config"]
+        self.slots, self.used = [], set()
+
+    def choose(self, opposite=None, prefer=None):
+        # Use every actual known source family, even when one preset's
+        # different children used different routes.
+        diversifiers = {**self.raisers, **{f"\0{f}": f for f in self.source_families}}
+        available = [s for s in self.pool if s[0] not in self.used and s[0] not in self.raisers]
+        preferred = [s for s in available if s[1] == prefer]
+        return pr_claims.choose_verifier(preferred or self.pool, diversifiers, self.used,
+                                         cross_family=self.cfg["cross_family"], opposite_of=opposite)
+
+    def add_slots(self, count):
+        keys = []
+        while len(self.slots) < count:
+            ordinal = len(self.slots) + 1
+            opposite = None
+            if ordinal == 2 and self.cfg["cross_family"]:
+                first = self.slots[0]
+                job = self.last_job(first) or {}
+                opposite = job.get("family") or first.get("desired_family")
+            choice = self.choose(opposite)
+            slot = {"slot": ordinal, "jobs": [], "opposite_of": opposite,
+                    "desired_family": choice[1] if choice else "unknown"}
+            self.slots.append(slot)
+            if choice:
+                keys.append(self.dispatch(slot, choice))
+            else:
+                self.driver.friction("verifier-shortfall", f"{self.claim}: no eligible unused seat for slot {ordinal}")
+        return keys
+
+    def dispatch(self, slot, choice):
+        seat, family = choice
+        self.used.add(seat)
+        ordinal, retries = slot["slot"], slot["jobs"]
+        key = self.driver.add(f"vote-{self.claim.lower()}-slot-{ordinal:02d}-try-{len(retries)+1:02d}",
+                              "vote", seat, self.task, claim=self.claim, slot=ordinal,
+                              planned_family=family, source_families=sorted(self.source_families))
+        retries.append(key)
+        return key
+
+    def last_job(self, slot):
+        return self.driver.jobs[slot["jobs"][-1]] if slot["jobs"] else None
+
+    def retries(self):
+        keys = []
+        for slot in self.slots:
+            job = self.last_job(slot)
+            if not job or job["status"] != "unavailable":
+                continue
+            choice = self.choose(slot["opposite_of"], prefer=slot["desired_family"])
+            if choice:
+                self.driver.friction("verifier-retry", f"{self.claim} slot {slot['slot']}: "
+                                     f"{job['seat']} unavailable; trying {choice[0]}", choice[0])
+                keys.append(self.dispatch(slot, choice))
+        return keys
+
+    def first_vote(self):
+        return (self.last_job(self.slots[0]) or {}).get("vote")
+
+    def verdict(self):
+        valid, votes = [], []
+        known_sources = self.source_families - {"unknown"}
+        provenance_unknown = not known_sources or "unknown" in self.source_families
+        for slot in self.slots:
+            job = self.last_job(slot) or {}
+            raw = job.get("vote")
+            valid.append(raw)
+            family = job.get("family") or job.get("planned_family") or "unknown"
+            overlap = bool(job.get("child_id") and family in known_sources)
+            fallback = len(slot["jobs"]) > 1 and bool(job.get("child_id")) and family_assignment_weaker(
+                slot["desired_family"], family, known_sources, slot["opposite_of"], self.cfg["cross_family"])
+            slot.update(family_fallback=fallback, same_family=overlap, family=family, answered=bool(raw),
+                        unknown_provenance=provenance_unknown or family == "unknown")
+            vote = {"claim": self.claim, "slot": slot["slot"], "seat": job.get("seat"), "family": family,
+                    "same_family": overlap, "verdict": None}
+            if raw:
+                vote.update({k: raw[k] for k in ("verdict", "severity", "trigger", "base", "refutation", "checked")})
+            else:
+                vote["error"] = job.get("error") or "no eligible unused verifier"
+            votes.append(vote)
+        if len(self.slots) >= 2 and self.cfg["cross_family"]:
+            first, second = self.slots[:2]
+            slot_families = [first["family"], second["family"]]
+            desired = {first["desired_family"], second["desired_family"]}
+            if (len(desired) == 2 and "unknown" not in desired and len(set(slot_families)) == 1 and
+                    first["answered"] and second["answered"] and any(len(s["jobs"]) > 1 for s in (first, second))):
+                second.update(family_fallback=True, verifier_families=slot_families)
+        verdict, severity = pr_claims.aggregate_votes(valid, len(self.slots))
+        fallback = any(s["family_fallback"] for s in self.slots)
+        if fallback:
+            self.driver.friction("same-family", f"{self.claim}: availability weakened family separation")
+        return dict(verdict=verdict, severity=severity, votes=votes,
+                    same_family=any(v["same_family"] for v in votes), family_fallback=fallback)
+
+
+def run_ballots(driver, canonical, rows, project, redact, location, base, lenses, pool,
+                delivery_of, provenance):
+    by_id = {r["row_id"]: r for r in rows}
+    ballots, result = [], []
+    driver.state["ballots"] = {}
+    for c in canonical:
+        members = [by_id[row_id] for row_id in c["members"]]
+        sources = defaultdict(set)
+        for row in members:
+            names = raising_seats(row)
+            if not names:
+                sources[""].add("unknown")
+            for seat in names:
+                sources[seat].update(provenance(row, seat))
+        raisers = {s: next(iter(fs)) if len(fs) == 1 else "unknown" for s, fs in sources.items() if s}
+        families = set().union(*sources.values())
+        task = canonical_task(driver.rdir, c, [project(m) for m in members], lenses, base, redact, location)
+        ballot = ClaimBallot(driver, c["id"], task, pool, raisers, families)
+        ballots.append(ballot)
+        driver.state["ballots"][c["id"]] = {"sources": {s: sorted(fs) for s, fs in sources.items()},
+                                              "slots": ballot.slots}
+        severity = next((s for s in pr_claims.SEVERITIES[:3] if any(m.get("severity") == s for m in members)), "none")
+        result.append({"format": pr_claims.FORMAT, **{k: v for k, v in c.items() if k != "fallback"},
+                       "sources": pr_claims.claim_sources(members, delivery_of), "raised_by": sorted(raisers),
+                       "raised_severity": severity})
+    driver.run_batch([key for b in ballots for key in b.add_slots(b.cfg["per_claim"])])
+    for phase in ("baseline", "escalation"):
+        if phase == "escalation":
+            driver.run_batch([key for b in ballots for key in b.add_slots(pr_claims.required_votes(b.cfg, b.first_vote()))])
+        while retries := [key for b in ballots for key in b.retries()]:
+            driver.run_batch(retries)
+    for row, ballot in zip(result, ballots):
+        row.update(ballot.verdict())
+    return result
+
+
+@friction_stage("verify-pr")
+def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, parallel, timeout, check_stop):
+    """Run a fresh claim-v1 attempt under the caller's lock."""
+    if tier not in ("full", "lite") or type(parallel) is not int or parallel <= 0:
+        raise Fail("claim verification requires a full or lite tier and positive parallelism")
+    prd = pr_review.read_json(rdir / "project" / "pr.json", "pr config")
+    if not isinstance(prd, dict):
+        raise Fail("pr.json: expected a configuration object")
+    mode = run.get("mode", "pr")
+    tree = frozen_root(rdir, run, "tree")
+    base = frozen_root(rdir, run, "base_tree") if cfg["compare_base"] else None
+    if base and not run.get("base"):
+        raise Fail("verification requires the recorded base revision for base comparison")
+    if (not radir.name.isascii() or not radir.name.isdecimal() or radir.is_symlink() or
+            radir.parent != rdir / "review" or not radir.resolve().is_relative_to(rdir.resolve())):
+        raise Fail("claim verification requires a numbered review attempt in the run directory")
+    panel, mapping, names = full_claim_panel(prd) if tier == "full" else ([], {}, LITE_VERIFIERS)
+    check_claim_routes(seats, [MERGER, *names])
+    pool = [(name, pr_claims.model_family(seats[name]["kind"], seats[name]["model"])) for name in names]
+    fan = fanout(prd)
+    candidates = read_jsonl(radir / "candidates.jsonl", "candidates")
+    checklist = read_jsonl(radir / "checklist.jsonl", "checklist")
+    if not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in candidates):
+        raise Fail("candidates.jsonl: each raw candidate must be an object with a string id")
+    packet_doc = optional_object(rdir / "packet" / "manifest.json")
+    historical = {**packet_doc, **optional_object(radir / "manifest.json")}
+    lens_docs = pr_review.as_list(pr_review.read_json(rdir / "packet" / "lenses.json", "lens packet"), "lenses")
+    lenses = {str(l["name"]): l for l in lens_docs if isinstance(l, dict) and l.get("name")}
+    if tier == "lite":
+        historical["seats"] = {**{s: seats[s] for s in delivery_of if s in seats}, **(historical.get("seats") or {})}
+    provenance, source_models = review_provenance(radir, historical)
+    source_models.update(s["model"] for s in (historical.get("seats") or {}).values()
+                         if isinstance(s.get("model"), str) and s["model"])
+    check_stop()
+    vdir = next_attempt(rdir / "verify")
+    friction_attempt(vdir.name)
+    st = {"format": pr_claims.FORMAT, "stage": "lite" if tier == "lite" else "verify-pr", "review": radir.name,
+          "source": str((radir / "candidates.jsonl").relative_to(rdir)), "tier": tier,
+          "config": cfg, "seats": seats, "delivery": delivery_of, "jobs": {}, "children": {}, "status": "running"}
+    driver = ClaimJobs(rk, rdir, vdir, run, st, parallel, timeout, check_stop)
+    try:
+        driver.save()
+        line_notes = []
+        normalized = [normalize(row, line_notes) for row in candidates]
+        record_line_notes(rdir, line_notes)
+        for row in normalized:
+            if row.get("file") and any((hc := claim_location_check(tree, row)).values()):
+                driver.friction("hallucination", f"candidate {row['id']}: {hc}")
+        claimed = prepare_checklist(rdir, checklist, normalized, fan["verify_claims"])
+        packet = checklist_read_list(rdir, tier, mode, compare_base=bool(base)) if claimed else []
+        outcomes, findings, refuting = check_lens_claims(driver, claimed, tree, packet, lenses,
+                                                         pool, panel, mapping, provenance)
+        pr_review.write_jsonl(vdir / "claims.jsonl", outcomes)
+        rows = pr_claims.snapshot_rows(candidates, findings)
+        refuting_by_occurrence = {r["row_id"]: refuting[id(f)] for r, f in zip(rows[len(candidates):], findings)}
+
+        def source_families(row, seat):
+            if row["row_id"] in refuting_by_occurrence:
+                return {refuting_by_occurrence[row["row_id"]]}
+            return provenance(row, seat)
+
+        project, redact, location = anonymous_projection(seats, rows, rdir, tree, base, source_models)
+        canonical = merge_attempt(driver, rows, [project(r) for r in rows], base=base)
+        votes = run_ballots(driver, canonical, rows, project, redact, location, base, lenses, pool,
+                            delivery_of, source_families)
+        check_stop()
+        counts = Counter(row["verdict"] for row in votes)
+        summary = {"attempt": vdir.name, "review": radir.name, "format": pr_claims.FORMAT,
+                   "claims": len(canonical), "checklist_claims": len(outcomes), "raw_rows": len(rows),
+                   "claim_findings": len(findings), "children": len(driver.children),
+                   **{v: counts[v] for v in (*pr_claims.VOTE_VERDICTS, "contested")}}
+        st.update(status="done", summary=summary)
+        pending = vdir / "verdicts.jsonl.tmp"
+        pr_review.write_jsonl(pending, votes)
+        driver.save()
+        pending.replace(vdir / "verdicts.jsonl")
+    except BaseException as exc:
+        driver.abort(exc)
+        raise
+    return vdir, summary

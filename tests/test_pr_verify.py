@@ -1176,3 +1176,34 @@ def test_a_defect_finding_still_gets_the_severity_rubric(tmp_path):
 def test_a_quality_finding_whose_lens_is_unknown_still_gets_the_quality_task(tmp_path):
     task = pr_verify.verify_task(tmp_path, {"category": "quality", "lens": "gone"}, {})
     assert "WORTH IT" in task and "(none given)" in task
+
+
+@pytest.mark.parametrize("problem, message", [
+    ("model", "--model"), ("policy", "positive integer"), ("panel", "valid preset names"),
+    ("mapping", "map each panel seat"), ("base", "frozen base_tree"), ("tree", "frozen tree"),
+    ("review", "numbered review"),
+])
+def test_opted_in_full_verification_preflight_is_retryable(tmp_path, fake_rafiki, problem, message):
+    direct = {"kind": "fundi", "model": "gptapi/gpt-test"}
+    fake_rafiki.presets.update({p: direct for p in (pr_verify.MERGER, *VERIFIERS.values())})
+    pr = {"panel": PANEL, "verifiers": VERIFIERS, "verify": {}}
+    kwargs = {}
+    if problem == "model":
+        kwargs["model"] = "gptapi/gpt-other"
+    elif problem == "policy":
+        pr["verify"] = {"per_claim": 0}
+    elif problem == "panel":
+        pr["panel"] = []
+    elif problem == "mapping":
+        pr["verifiers"] = {}
+    elif problem == "review":
+        kwargs["review"] = "../01"
+    home, rdir = make_run(tmp_path, pr=pr)
+    if problem == "tree":
+        (rdir / "tree").rename(rdir / "not-tree")
+    with pytest.raises(Fail, match=message):
+        run_stage(fake_rafiki, home, **kwargs)
+    assert fake_rafiki.seat_spawns == []
+    assert not (rdir / pr_verify.CLAIM).exists()
+    state = json.loads((rdir / "state.json").read_text())
+    assert state["status"] == "verifying" and "verify_error" in state

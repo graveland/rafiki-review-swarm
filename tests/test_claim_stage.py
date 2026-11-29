@@ -1,0 +1,373 @@
+"""Offline checks of the fresh claim driver and its published artifacts."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from review_swarm import pr_claims, pr_state, pr_verify
+from review_swarm.common import AtCap, Fail
+from review_swarm.stages import RATE_LIMIT_RESUME_LABEL
+from tests.test_pr_verify import CLAIM, PANEL, VERIFIERS, cand, friction_log, jsonl, make_run, run_stage
+
+MERGER = pr_verify.MERGER
+CLAUDE, GPT = pr_verify.LITE_VERIFIERS
+ANTHROPIC = {"kind": "claude", "model": "anthropic/claude-test", "version": 1}
+OPENAI = {"kind": "fundi", "model": "gptapi/gpt-test", "version": 1}
+SPECS = {MERGER: OPENAI, CLAUDE: ANTHROPIC, GPT: OPENAI,
+         **dict(zip(VERIFIERS.values(), (ANTHROPIC, OPENAI, OPENAI)))}
+
+
+def disk(path, value):
+    path.write_text(json.dumps(value))
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def group(i=1, *members):
+    return {"id": f"C{i:02d}", "title": "one issue", "mechanism": "missing guard",
+            "consequence": "bad state", "file": "src/foo.go", "line": 10,
+            "members": list(members), "representative": members[0]}
+
+
+def vote(claim="C01", verdict="introduced", severity="S2", **kw):
+    return {"claim": claim, "verdict": verdict, "severity": severity,
+            "trigger": "tree/src/foo.go:10 deciding guard", "base": "base_tree/src/foo.go:10 base guard",
+            "refutation": "head has a guard" if verdict == "not-real" else "",
+            "checked": ["tree/src/foo.go:10"], **kw}
+
+
+def respond(fake, monkeypatch, replies):
+    original = fake.spawn_seat
+
+    def spawn(name, **kw):
+        key = kw["labels"]["review/job"]
+        answer = replies(key, kw)
+        cid, sid, delivery = original(name, **kw)
+        if answer is not None:
+            fake.answers[name] = "```json\n" + json.dumps(answer) + "\n```" if isinstance(answer, dict) else answer
+        return cid, sid, delivery
+
+    monkeypatch.setattr(fake, "spawn_seat", spawn)
+    original_info = fake.child_info
+
+    def info(cid):
+        meta = original_info(cid)
+        spawn = next(s for s in fake.seat_spawns if s["child_id"] == cid)
+        spec = fake.presets[spawn["preset"]]
+        return dict(meta, model=spec["model"], kind=spec["kind"])
+
+    monkeypatch.setattr(fake, "child_info", info)
+    monkeypatch.setattr(pr_verify.time, "sleep", lambda _: None)
+
+
+def setup_case(tmp_path, fake, rows=(), checklist=(), *, policy=None, verify_claims=False):
+    project = {"panel": PANEL, "verifiers": VERIFIERS, "verify_claims": verify_claims,
+               "verify": policy or {}}
+    home, rdir = make_run(tmp_path, rows, checklist, pr=project)
+    base = rdir / "base_tree"
+    (base / "src").mkdir(parents=True)
+    (base / "src/foo.go").write_text("package base\n" * 200)
+    (rdir / "tree/src/bar.go").write_text("package head\n" * 200)
+    (rdir / "packet/intent.md").write_text("Intent\n")
+    (rdir / "packet/diff.patch").write_text("Diff\n")
+    run = dict(read(rdir / "run.json"), base="abc123", head="def456", base_tree=str(base))
+    disk(rdir / "run.json", run)
+    fake.presets.update(SPECS)
+    return home, rdir, run, project
+
+
+def shared(fake, rdir, run, project, *, stop=lambda: None, tier="lite", specs=None, timeout=2):
+    return pr_verify.run_claim_attempt(
+        fake, rdir, run, rdir / "review/01", tier=tier, cfg=pr_claims.verify_config(project, tier, "pr"),
+        seats=SPECS if specs is None else specs, delivery_of={PANEL[0]: "fork"}, parallel=8,
+        timeout=timeout, check_stop=stop)
+
+
+def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    one = cand("original-1", f"braces {{base_rules}} and {PANEL[0]}", raised_by=PANEL[0])
+    two = dict(cand("original-2", "proof from second file", line=12, raised_by=PANEL[0]), file="src/bar.go")
+    home, rdir, _, _ = setup_case(tmp_path, fake, [one, two])
+    manifest = {"seats": {PANEL[0]: OPENAI}}
+    disk(rdir / "packet/manifest.json", manifest)
+    source = rdir / "review/01/source"
+    source.mkdir()
+    disk(source / "child.json", {"preset": PANEL[0], "model": "anthropic/claude-actual"})
+    one["evidence"] = "here is anthropic/claude-actual"
+    pr_verify.pr_review.write_jsonl(rdir / "review/01/candidates.jsonl", [one, two])
+    finish = []
+    real_save = pr_verify.save_state
+    monkeypatch.setattr(pr_verify, "save_state", lambda d, st: (
+        finish.append(d) if d == rdir and st.get("status") == "done" else None, real_save(d, st))[1])
+    respond(fake, monkeypatch, lambda k, _: {"claims": [group(1, "R000001", "R000002")]} if k == "merge" else vote())
+    out = run_stage(fake, home)
+    vdir = rdir / "verify/01"
+    assert out["claims"] == 1 and out["raw_rows"] == 2 and out["introduced"] == 1
+    assert finish == [rdir]
+    assert not (rdir / pr_verify.CLAIM).exists()
+    rows, raw = pr_claims.load_claim_rows(vdir)
+    assert raw["R000001"] == dict(one, row_id="R000001")
+    assert {r["file"] for r in raw.values()} == {"src/foo.go", "src/bar.go"}
+    assert rows[0]["raised_by"] == [PANEL[0]]
+    assert [v["family"] for v in rows[0]["votes"]] == ["openai", "anthropic"]
+    assert [v["same_family"] for v in rows[0]["votes"]] == [False, True]
+    assert "fallback" not in jsonl(vdir / "verdicts.jsonl")[0]
+    assert read(rdir / "state.json")["verify"] == read(vdir / "state.json")["summary"]
+    assert not fake.fork_spawns
+    for s in fake.seat_spawns:
+        prompt = s["instruction"]
+        assert "{base_rules}" in prompt
+        assert "anthropic/claude-actual" not in prompt and PANEL[0] not in prompt
+        assert "proof from second file" in prompt and "original-1" not in prompt
+        assert not s["packet_files"] and Path(s["cwd"]) == rdir
+        if s["preset"] != MERGER:
+            assert "Base comparison enabled" in prompt and "base_tree/" in prompt
+
+
+@pytest.mark.parametrize("merge", ["not JSON", {"claims": [group(1, "R000001", "R000001"),
+                                                         group(2, "R000002")]}])
+def test_invalid_merge_keeps_all_occurrences(tmp_path, fake_rafiki, monkeypatch, merge):
+    _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [cand("same", f"issue {i}") for i in range(3)])
+    respond(fake_rafiki, monkeypatch, lambda k, _: merge if k == "merge" else vote(k.split("-")[1].upper()))
+    vdir, stats = shared(fake_rafiki, rdir, run, project)
+    rows, raw = pr_claims.load_claim_rows(vdir)
+    assert stats["claims"] == len(raw) == 3
+    assert [r["fallback"] for r in rows] == [True, merge == "not JSON", True]
+    assert (vdir / "merge/raw.md").read_text()
+
+
+def test_empty_and_context_overflow(tmp_path, fake_rafiki, monkeypatch):
+    _, rdir, run, project = setup_case(tmp_path, fake_rafiki)
+    vdir, stats = shared(fake_rafiki, rdir, run, project)
+    assert stats["children"] == 0 and fake_rafiki.seat_spawns == []
+    assert pr_claims.load_claim_rows(vdir) == ([], {})
+    pr_verify.pr_review.write_jsonl(rdir / "review/01/candidates.jsonl", [cand("one", "issue")])
+    respond(fake_rafiki, monkeypatch, lambda *_: vote())
+    specs = {**SPECS, MERGER: {**OPENAI, "context_window": 100}}
+    vdir, stats = shared(fake_rafiki, rdir, run, project, specs=specs)
+    assert vdir.name == "02" and stats["children"] == 1
+    assert fake_rafiki.seat_spawns[0]["preset"] != MERGER
+    assert "context window" in read(vdir / "merge.json")["notes"][0]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_lite_checklist_refutation_becomes_finding_without_full_packet(tmp_path, fake_rafiki, monkeypatch, enabled):
+    _, rdir, run, project = setup_case(tmp_path, fake_rafiki, checklist=[CLAIM], verify_claims=enabled)
+    (rdir / "packet/files.txt").unlink()
+    disk(rdir / "packet/manifest.json", {"seats": {CLAIM["raised_by"]: OPENAI}})
+
+    def replies(k, kw):
+        if k.startswith("checklist"):
+            assert kw["preset"] == CLAUDE
+            assert kw["packet_files"] == ["packet/intent.md", "packet/diff.patch"]
+            assert "Check the guard and the caller." in kw["instruction"]
+            return {"holds": False, "reasoning": "The lens has no grounding"}
+        if k == "merge":
+            assert "lens unanswered" in kw["instruction"]
+            return {"claims": [group(1, "R000001")]}
+        assert kw["preset"] == GPT
+        return vote(verdict="not-real", severity="none")
+
+    respond(fake_rafiki, monkeypatch, replies)
+    @pr_state.friction_stage("lite")
+    def caller():
+        pr_state.friction_attempt("review-scope")
+        result = shared(fake_rafiki, rdir, run, project)
+        pr_state.append_friction(rdir, {"kind": "caller"})
+        return result
+
+    vdir, stats = caller()
+    assert stats["checklist_claims"] == stats["claim_findings"] == int(enabled)
+    assert len(fake_rafiki.seat_spawns) == 3 * int(enabled)
+    if enabled:
+        assert jsonl(vdir / "claims.jsonl")[0]["verdict"] == "refuted"
+        assert jsonl(vdir / "verdicts.jsonl")[0]["verdict"] == "not-real"
+        for f in friction_log(rdir)[:-1]:
+            assert (f["stage"], f["attempt"]) == ("verify-pr", vdir.name)
+    assert friction_log(rdir)[-1]["attempt"] == "review-scope"
+    assert read(vdir / "state.json")["stage"] == "lite"
+    assert read(rdir / "state.json")["status"] == "verifying"
+
+
+@pytest.mark.parametrize("raised, first, n, verdict", [
+    ("S1", vote(severity="S2"), 1, "introduced"),
+    ("S3", vote(severity="S1"), 2, "contested"),
+    ("S1", vote(verdict="pre-existing", severity="S2"), 1, "pre-existing"),
+    ("S3", vote(claim="C99", severity="S1"), 1, "unproven"),
+    ("S3", dict(vote(severity="S1"), base=""), 1, "unproven"),
+])
+def test_escalation_depends_on_the_first_valid_vote(tmp_path, fake_rafiki, monkeypatch, raised, first, n, verdict):
+    _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [dict(cand("a", "issue"), severity=raised)])
+    respond(fake_rafiki, monkeypatch, lambda k, _: {"claims": [group(1, "R000001")]} if k == "merge"
+            else (first if "slot-01" in k else vote(verdict="not-real", severity="none")))
+    vdir, stats = shared(fake_rafiki, rdir, run, project)
+    [row], _ = pr_claims.load_claim_rows(vdir)
+    assert row["raised_severity"] == raised
+    assert row["verdict"] == verdict and stats[verdict] == 1
+    assert len(row["votes"]) == n
+    if verdict == "unproven":
+        assert row["votes"][0]["verdict"] is None and row["votes"][0]["error"]
+    if verdict == "contested":
+        assert [v["verdict"] for v in row["votes"]] == ["introduced", "not-real"]
+
+
+def test_late_baseline_slot_and_parked_child(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    home, rdir, _, _ = setup_case(tmp_path, fake, [cand("a", "issue")],
+                                   policy={"per_claim": 2, "escalate": ["S1"], "escalate_to": 3})
+    respond(fake, monkeypatch, lambda k, _: {"claims": [group(1, "R000001")]} if k == "merge"
+            else vote(severity="S1" if "slot-01" in k else "S2"))
+    info, parked = fake.child_info, []
+
+    def delayed(cid):
+        child = info(cid)
+        if "slot-01" in fake._children[cid]["name"] and not parked:
+            parked.append(cid)
+            return dict(child, status="exited", labels={RATE_LIMIT_RESUME_LABEL: "2026-12-01T01:00:00Z"})
+        return child
+
+    monkeypatch.setattr(fake, "child_info", delayed)
+    run_stage(fake, home)
+    vdir = rdir / "verify/01"
+    [row], _ = pr_claims.load_claim_rows(vdir)
+    assert parked and fake.stops.index(parked[0]) > fake.stops.index("c_3")
+    assert [v["slot"] for v in row["votes"]] == [1, 2, 3]
+    assert all("try-02" not in s["name"] for s in fake.seat_spawns)
+
+
+@pytest.mark.parametrize("failure", ["spawn", "terminal", "all"])
+def test_unavailable_records_alternate_and_family_loss(tmp_path, fake_rafiki, monkeypatch, failure):
+    fake = fake_rafiki
+    row = cand("a", "issue", raised_by=PANEL[0])
+    home, rdir, _, _ = setup_case(tmp_path, fake, [row])
+    # Both alternatives are GPT, so losing the Claude slot weakens verifier
+    # diversity even though neither surviving verifier overlaps the source.
+    def reply(k, kw):
+        if k == "merge":
+            return {"claims": [group(1, "R000001")]}
+        preferred = kw["preset"] == VERIFIERS[PANEL[0]]
+        if failure == "all" or (failure == "spawn" and preferred):
+            raise Fail("quota exhausted")
+        if failure == "terminal" and preferred:
+            return None
+        return vote()
+
+    respond(fake, monkeypatch, reply)
+    info = fake.child_info
+
+    def exited(cid):
+        child = info(cid)
+        if failure == "terminal" and child["model"] == ANTHROPIC["model"]:
+            return dict(child, status="exited", error="provider unavailable")
+        return child
+
+    monkeypatch.setattr(fake, "child_info", exited)
+    run_stage(fake, home)
+    vdir = rdir / "verify/01"
+    [row], _ = pr_claims.load_claim_rows(vdir)
+    st = read(vdir / "state.json")
+    assert any(j["status"] == "unavailable" for j in st["jobs"].values())
+    retry = [j for k, j in st["jobs"].items() if k.endswith("try-02")]
+    assert len(retry) == 1
+    assert row["same_family"] is False
+    assert row["family_fallback"] is (failure != "all")
+    if failure != "all":
+        assert row["verdict"] == "introduced"
+        assert st["ballots"]["C01"]["slots"][1]["verifier_families"] == ["openai", "openai"]
+    else:
+        assert row["verdict"] == "unproven" and all(v["verdict"] is None for v in row["votes"])
+
+
+def test_at_cap_requeues_without_consuming_retry(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    home, rdir, _, _ = setup_case(tmp_path, fake, [cand("a", "issue")])
+    attempted = []
+
+    def reply(k, _):
+        attempted.append(k)
+        if "slot-02" in k and attempted.count(k) == 1:
+            raise AtCap("cap")
+        return {"claims": [group(1, "R000001")]} if k == "merge" else vote()
+
+    respond(fake, monkeypatch, reply)
+    run_stage(fake, home)
+    assert attempted[-1] == attempted[-2]
+    [row], _ = pr_claims.load_claim_rows(rdir / "verify/01")
+    assert row["verdict"] == "introduced" and row["family_fallback"] is False
+
+
+@pytest.mark.parametrize("failure", ["stop", "exception"])
+def test_abort_stops_live_children_preserves_failure_and_lock(tmp_path, fake_rafiki, monkeypatch, failure):
+    fake = fake_rafiki
+    home, rdir, _, _ = setup_case(tmp_path, fake, [cand("a", "issue")])
+    respond(fake, monkeypatch, lambda k, _: {"claims": [group(1, "R000001")]} if k == "merge" else None)
+    info, real_stop = fake.child_info, fake.stop
+
+    def check():
+        if failure == "stop" and len(fake.seat_spawns) >= 2:
+            raise KeyboardInterrupt("stop requested")
+
+    def explode(cid):
+        if failure == "exception" and cid == "c_2":
+            raise RuntimeError("original failure")
+        return info(cid)
+
+    def stop(cid):
+        real_stop(cid)
+        if cid == "c_2":
+            raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(fake, "child_info", explode)
+    monkeypatch.setattr(fake, "stop", stop)
+    with pytest.raises(KeyboardInterrupt if failure == "stop" else RuntimeError,
+                       match="stop requested" if failure == "stop" else "original failure"):
+        run_stage(fake, home, check_stop=check)
+    assert {s["child_id"] for s in fake.seat_spawns} == set(fake.stops)
+    assert not (rdir / "verify/01/verdicts.jsonl").exists()
+    assert read(rdir / "verify/01/state.json")["status"] == "failed"
+    assert read(rdir / "state.json")["status"] == "verifying"
+    assert "verify_in_progress" not in read(rdir / "state.json")
+    assert not (rdir / pr_verify.CLAIM).exists()
+
+
+def test_disabled_base_and_unsafe_model_paths_not_read(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    outside = tmp_path / "outside"
+    outside.write_text("never quoted")
+    paths = [str(outside), "../packet/intent.md", "src/foo.go:1-2", "escape.go"]
+    rows = [dict(cand(str(i), "issue"), file=p) for i, p in enumerate(paths)]
+    home, rdir, run, project = setup_case(tmp_path, fake, rows, policy={"compare_base": False})
+    (rdir / "tree/escape.go").symlink_to(outside)
+    disk(rdir / "run.json", dict(run, base=None))
+
+    def reply(k, kw):
+        assert not kw["packet_files"]
+        assert all(p not in kw["instruction"] for p in paths)
+        if k == "merge":
+            return {"claims": [group(1, *[f"R{i:06d}" for i in range(1, 5)])]}
+        assert "Base comparison disabled" in kw["instruction"]
+        return vote()
+
+    respond(fake, monkeypatch, reply)
+    run_stage(fake, home)
+    [row], raw = pr_claims.load_claim_rows(rdir / "verify/01")
+    assert row["file"] == "" and row["verdict"] == "unproven"
+    assert set(paths) == {r["file"] for r in raw.values()}
+    assert all("compare_base" in v["error"] for v in row["votes"])
+
+
+def test_timeout_is_not_availability_and_not_a_negative_vote(tmp_path, fake_rafiki, monkeypatch):
+    fake = fake_rafiki
+    _, rdir, run, project = setup_case(tmp_path, fake, [cand("a", "issue")])
+    respond(fake, monkeypatch, lambda k, _: {"claims": [group(1, "R000001")]} if k == "merge" else None)
+    child_info = fake.child_info
+    monkeypatch.setattr(fake, "child_info", lambda cid: dict(child_info(cid), status="running")
+                        if "slot-" in fake._children[cid]["name"] else child_info(cid))
+    vdir, _ = shared(fake, rdir, run, project, timeout=-1)
+    [row], _ = pr_claims.load_claim_rows(vdir)
+    assert len(fake.seat_spawns) == 2 and row["votes"][0]["verdict"] is None
+    assert row["verdict"] == "unproven"
+    assert "timeout" in row["votes"][0]["error"]
