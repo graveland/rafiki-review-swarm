@@ -369,8 +369,9 @@ def pr_abort(home, args):
     rdir, run = home.load_run(args.run)
     state = pr_state.load_state(rdir)
     abortable(rdir, run, state)
-    # Hold the same claim as gather and lite through the fresh check and save.
-    claim = pr_lite.acquire_lite(rdir, run, stage="abort")
+    # Hold the same claim as lite through the fresh check and save. A check
+    # alone would let lite start after the check but before the abort write.
+    pr_lite.acquire_lite(rdir, run, stage="abort")
     try:
         fresh = pr_state.load_state(rdir)
         abortable(rdir, run, fresh, holds_lite_claim=True)
@@ -381,7 +382,7 @@ def pr_abort(home, args):
         fresh["status"] = "aborted"
         pr_state.save_state(rdir, fresh)
     finally:
-        pr_gather.release_run_claim(rdir, claim)
+        pr_lite.release_lite(rdir)
     print(f"run {run['run_id']}: aborted (was {was})")
 
 
@@ -409,19 +410,12 @@ def abortable(rdir, run, state, *, holds_lite_claim=False):
 def live_stage(rdir, state, *, holds_lite_claim=False):
     """Describe a live stage, or return None. For lite, only its exclusive claim
     establishes liveness: lite-running can outlive the process and lock."""
-    for stage, name in (("gather", pr_gather.LEGACY_GATHER_CLAIM), ("review", pr_review.CLAIM),
+    for stage, name in (("gather", pr_gather.CLAIM), ("review", pr_review.CLAIM),
                         ("verify", pr_verify.CLAIM), ("lite", pr_lite.CLAIM)):
         if stage == "lite" and holds_lite_claim:
             continue
         f = rdir / name
         if f.exists():
-            if name == pr_gather.CLAIM:
-                try:
-                    owner = json.loads(f.read_text())
-                    if isinstance(owner, dict) and owner.get("stage") in ("lite", "gather", "abort"):
-                        stage = owner["stage"]
-                except (OSError, ValueError):
-                    pass
             return f"a {stage} is live ({f.name}: {claim_who(f)})"
     for key, stage in (("in_progress", "gather"), ("verify_in_progress", "verify")):
         m = state.get(key)

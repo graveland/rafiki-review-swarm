@@ -26,6 +26,7 @@ request that ends at the pack leaves an entry every cell of the seat can use.
 """
 
 import json
+import os
 import threading
 import time
 
@@ -37,7 +38,7 @@ from .runs import next_attempt, run_cwd, with_tools
 from .stages import AT_CAP, child_metrics, settled
 
 STAGE = "lite"
-CLAIM = pr_gather.CLAIM
+CLAIM = "lite.lock"
 GENERAL = "general"
 DEFAULT_TIMEOUT = 1800
 DEFAULT_PARALLEL = 6
@@ -340,12 +341,24 @@ def verdict_rows(clusters, votes, seat):
 
 
 def acquire_lite(rdir, run, *, stage=STAGE):
-    return pr_gather.acquire_run_claim(rdir, run, stage)
+    """Serialize lite ownership and abort's status write on the same claim."""
+    path = rdir / CLAIM
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        raise Fail(f"run {run['run_id']}: {path} is held by lite or pr abort; if that process is gone, "
+                   f"remove {path}") from None
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps({"stage": stage, "pid": os.getpid(), "at": now_iso()}, sort_keys=True) + "\n")
+    except BaseException:
+        release_lite(rdir)
+        raise
 
 
 def claim_lite(rdir, run):
     """Lite builds its own packet, so claim only a fresh run."""
-    claim = acquire_lite(rdir, run)
+    acquire_lite(rdir, run)
     try:
         state = pr_state.load_state(rdir)
         if state.get("status") != "gathering":
@@ -354,9 +367,17 @@ def claim_lite(rdir, run):
         state["status"] = "lite-running"
         pr_state.save_state(rdir, state)
     except BaseException:
-        pr_gather.release_run_claim(rdir, claim)
+        release_lite(rdir)
         raise
-    return claim
+
+
+def release_lite(rdir):
+    try:
+        os.unlink(rdir / CLAIM)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"lite: could not release {rdir / CLAIM}: {e}")
 
 
 class StopWatch:
@@ -405,7 +426,7 @@ def stage_lite(rk, home, args):
     parallel = max(1, int(getattr(args, "parallel", DEFAULT_PARALLEL) or DEFAULT_PARALLEL))
     timeout = int(getattr(args, "timeout", DEFAULT_TIMEOUT) or DEFAULT_TIMEOUT)
 
-    claim = claim_lite(rdir, run)
+    claim_lite(rdir, run)
     spawned = {}
     try:
         result = _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned)
@@ -426,7 +447,7 @@ def stage_lite(rk, home, args):
             print(f"lite: could not record the failure: {e2}")
         raise
     finally:
-        pr_gather.release_run_claim(rdir, claim)
+        release_lite(rdir)
     return result
 
 
@@ -443,6 +464,14 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
     budget, usable = pack_budget(specs, cfg, cells.values())
     adir = next_attempt(rdir / "review")
     pr_state.friction_attempt(adir.name)
+    attempt_state = {"stage": STAGE, "children": {}}
+    pr_state.save_state(adir, attempt_state)
+
+    def record_spawn(key, cid, sid):
+        spawned[key] = cid
+        attempt_state["children"][cid] = {"job": key, "conversation_id": sid}
+        pr_state.save_state(adir, attempt_state)
+
     for seat in sorted(pack_consumers(specs, cfg, cells.values())):
         if not specs[seat]["window"]:
             friction(rdir, seat, "context-window",
@@ -454,8 +483,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
                 "head": run["head"], "pack_budget_tokens": budget, "pack_tokens": None,
                 "lenses": [{"name": l.name, "sha256": l.sha256, "always": l.triggers == "always"} for l in selected],
                 "seats": {n: {"kind": s["kind"], "model": s["model"], "context_window": s["window"],
-                              "version": s["version"],
-                              **({"grant_digest": s["grant_digest"]} if "grant_digest" in s else {})} for n, s in specs.items()},
+                              "version": s["version"]} for n, s in specs.items()},
                 "cells": {k: {"seat": c["seat"], "delivery": c["delivery"], "focus": c["focus"]}
                           for k, c in cells.items()}}
     if cfg["verify"] is not None:
@@ -471,7 +499,6 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
         cid, sid, delivery = rk.spawn_seat(f"lite-{run['run_id']}-{key}"[:120], preset=seat, cwd=rdir,
                                            packet_files=INDEPENDENT_FILES[run["mode"]],
                                            instruction=instruction, labels=labels)
-        spawned[key] = cid
         return cid, sid, delivery
 
     def spawn_fork(key, seat, source, instruction, labels):
@@ -480,7 +507,6 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
         (cdir / "task.md").write_text(instruction)
         cid, sid = rk.spawn_fork(f"lite-{run['run_id']}-{key}"[:120], preset=seat, source=source, cwd=rdir,
                                  prompt=instruction, labels=labels)
-        spawned[key] = cid
         return cid, sid
 
     def cell_labels(c):
@@ -491,18 +517,17 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
 
     # Phase 1: the gatherer and every independent cell start together.
     gather_seat = cfg["gather"]
-    if cfg["verify"] is not None:
-        for reserved in sorted(pr_gather.RESERVED_CLAIM_SEATS.intersection(specs)):
-            pr_gather.check_reserved_seat(rk, reserved, specs[reserved])
     gcid = None
     try:
-        gcid, _, _ = spawn_independent("gather", gather_seat, gather_instruction(rdir, run, intent, budget),
+        gcid, sid, _ = spawn_independent("gather", gather_seat, gather_instruction(rdir, run, intent, budget),
                                        {**labels_base, "review/seat": gather_seat, "review/cell": "gather"})
     except AtCap as e:
         raise Fail(f"spawn refused at the live-children cap: this stage needs max_children >= {need}; "
                    f"launch with --max-children {need} ({e})") from e
     except Fail as e:
         friction(rdir, gather_seat, "spawn-error", str(e), "gather")
+    else:
+        record_spawn("gather", gcid, sid)
     gather_started = time.time()
     gather_clock = {"spawned_at": gather_started}
     running, records = {}, {}
@@ -518,6 +543,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
         except Fail as e:
             friction(rdir, c["seat"], "spawn-error", str(e), c["key"])
             continue
+        record_spawn(c["key"], cid, sid)
         c.update({"child_id": cid, "conversation_id": sid, "spawned_at": time.time()})
         running[cid] = c
 
@@ -592,7 +618,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
     def start_warm(seat):
         key = f"{pr_review.slug(seat.rsplit(':', 1)[-1])}--warm"
         try:
-            cid, _ = spawn_fork(key, seat, gcid, WARM_PROMPT,
+            cid, sid = spawn_fork(key, seat, gcid, WARM_PROMPT,
                                 {**labels_base, "review/seat": seat, "review/cell": key, "review/delivery": "warm"})
         except AtCap:
             return AT_CAP
@@ -604,6 +630,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
             queues[seat] = []
             warms[seat] = {"key": key, "state": "failed"}
             return None
+        record_spawn(key, cid, sid)
         warms[seat] = {"key": key, "child_id": cid, "spawned_at": time.time(), "state": "running"}
         forks_running[cid] = warms[seat]
         return cid
@@ -642,6 +669,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
         except Fail as e:
             friction(rdir, c["seat"], "spawn-error", str(e), c["key"])
             return None
+        record_spawn(c["key"], cid, sid)
         c.update({"child_id": cid, "conversation_id": sid, "spawned_at": time.time()})
         running[cid] = c
         forks_running[cid] = c
@@ -684,8 +712,8 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
             time.sleep(POLL)
 
     phases["cells"] = (phases.get("gather", (started, started))[1], time.time())
-    if not records:
-        raise Fail(f"no panel cell answered; see {adir} and friction.jsonl")
+    if not any(rec["usable"] for rec in records.values()):
+        raise Fail(f"no usable panel response; see {adir} and friction.jsonl")
 
     # Pool, exactly as the review stage pools.
     pooled = {"findings": [], "checklist": []}
@@ -711,7 +739,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
     else:
         vdir, summary, counts = legacy_attempt(
             rk, rdir, run, adir, tree, cfg, specs, gcid if gather_ok else None, pooled["findings"],
-            delivery_of, usable, pack, timeout, labels_base, spawned, stop, phases)
+            delivery_of, usable, pack, timeout, labels_base, record_spawn, stop, phases)
         seat_of["consolidate"] = cfg["consolidate"]
         outcome = f"{len(pooled['findings'])} findings in {summary['clusters']} buckets"
 
@@ -736,7 +764,7 @@ def _run(rk, home, args, rdir, run, cfg, specs, parallel, timeout, spawned):
 
 
 def legacy_attempt(rk, rdir, run, adir, tree, cfg, specs, source, findings, delivery_of, usable, pack, timeout,
-                   labels_base, spawned, stop, phases):
+                   labels_base, record_spawn, stop, phases):
     """Consolidate the pooled findings for design and legacy PR runs."""
     vdir = next_attempt(rdir / "verify")
     notes = []
@@ -750,7 +778,7 @@ def legacy_attempt(rk, rdir, run, adir, tree, cfg, specs, source, findings, deli
         consolidate_started = time.time()
         votes = consolidate(rk, rdir, run, vdir, tree, cseat, specs, source,
                             consolidation_input(clusters, tree, delivery_of), usable, pack, timeout,
-                            {**labels_base, "review/seat": cseat, "review/cell": "consolidate"}, spawned)
+                            {**labels_base, "review/seat": cseat, "review/cell": "consolidate"}, record_spawn)
         phases["consolidate"] = (consolidate_started, time.time())
     rows = verdict_rows(clusters, votes, cseat)
     pr_review.write_jsonl(vdir / "verdicts.jsonl", rows)
@@ -889,11 +917,17 @@ def collect(rk, adir, rdir, tree, mode, cell, info, conv):
            "always": cell["always"], "source": f"lite:{cell['focus']}", "delivery": cell["delivery"],
            "child_id": cell["child_id"], "spawned_at": cell["spawned_at"]}
     rec = pr_review.collect_child(rk, adir, rdir, tree, mode, job, info, conv, [])
+    # A parseable object without findings is not a valid empty findings answer.
+    rec["usable"] = False
+    if rec["parse_error"] is None:
+        result = pr_review.read_json(adir / cell["key"] / "result.json", "panel result")
+        findings = result.get("findings")
+        rec["usable"] = isinstance(findings, list) and (not findings or bool(rec["findings"]))
     print(f"  {cell['key']}: {len(rec['findings'])} findings{', PARSE ERROR' if rec['parse_error'] else ''}")
     return rec
 
 
-def consolidate(rk, rdir, run, vdir, tree, seat, specs, source, findings, usable, pack, timeout, labels, spawned):
+def consolidate(rk, rdir, run, vdir, tree, seat, specs, source, findings, usable, pack, timeout, labels, record_spawn):
     """Spawn the consolidator and return its votes. A fundi consolidator forks the
     gatherer when there is a pack it can hold, so it judges from the same reading
     the panel had; otherwise it reads the change itself. Its failure leaves every
@@ -912,14 +946,14 @@ def consolidate(rk, rdir, run, vdir, tree, seat, specs, source, findings, usable
     name = f"lite-{run['run_id']}-consolidate"
     try:
         if fork:
-            cid, _ = rk.spawn_fork(name, preset=seat, source=source, cwd=rdir, prompt=instruction, labels=labels)
+            cid, sid = rk.spawn_fork(name, preset=seat, source=source, cwd=rdir, prompt=instruction, labels=labels)
         else:
-            cid, _, _ = rk.spawn_seat(name, preset=seat, cwd=rdir, packet_files=INDEPENDENT_FILES[mode],
+            cid, sid, _ = rk.spawn_seat(name, preset=seat, cwd=rdir, packet_files=INDEPENDENT_FILES[mode],
                                       instruction=instruction, labels=labels)
     except (Fail, AtCap) as e:
         friction(rdir, seat, "spawn-error", str(e), "consolidate")
         return {}
-    spawned["consolidate"] = cid
+    record_spawn("consolidate", cid, sid)
     started = time.time()
     clock = {"spawned_at": started}
     while True:

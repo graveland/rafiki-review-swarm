@@ -98,8 +98,10 @@ silent run-time failure, as a fit claim. `pr status <run>` prints the same lines
 The same shape with `pr abort <run>` abandons the run instead, and with `pr status
 <run>` reads one without touching it. After the confirm, start `review`; `verify-pr`
 follows a finished full-tier review. Top-level `verify` or `full.verify` opts
-PR/delta into fresh claim checks. Use direct GPT and direct Claude routes for
-this path. Do not run `verify-pr` after `lite`.
+PRs into fresh claim checks. Delta always uses legacy verification. Use direct
+GPT and direct Claude routes for claim checks. Do not run `verify-pr` after
+`lite`. Full `gather` and `lite` do not share an atomic claim: never start both
+on the same run.
 
 gather lands at `confirmed` directly when the packet is under the threshold and no
 seat with a reported context window is over it, the ordinary path while no window

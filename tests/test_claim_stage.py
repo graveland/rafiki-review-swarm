@@ -17,7 +17,7 @@ MERGER = pr_verify.MERGER
 CLAUDE, GPT = pr_verify.LITE_VERIFIERS
 ANTHROPIC = {"kind": "claude", "model": "anthropic/claude-test", "version": 1}
 OPENAI = {"kind": "fundi", "model": "gptapi/gpt-test", "version": 1}
-SPECS = {MERGER: OPENAI, CLAUDE: ANTHROPIC, GPT: OPENAI,
+SPECS = {MERGER: dict(OPENAI, tools=["read"], mcp_servers=[], max_children=0), CLAUDE: ANTHROPIC, GPT: OPENAI,
          **dict(zip(VERIFIERS.values(), (ANTHROPIC, OPENAI, OPENAI)))}
 
 

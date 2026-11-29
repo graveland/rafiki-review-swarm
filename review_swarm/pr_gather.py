@@ -29,12 +29,9 @@ GATHER_TIMEOUT = 1200       # one seat, one answer
 CONTEXT_BUDGET_TOKENS = 20_000   # what the gather seat may spend on context ranges
 CONTEXT_FRACTION = 0.6      # share of a seat's window the packet may take before it blocks
 MERGE_SEAT = "review-merge:merge"
-_CLAIM_SEAT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?")
-CLAIM = "lite.lock"        # shared by full gather, lite and abort
-LEGACY_GATHER_CLAIM = ".gather.lock"
 RESERVED_CLAIM_SEATS = frozenset((MERGE_SEAT, "review-lite:verify-claude", "review-lite:verify-gpt"))
-_RESERVED_TOOLS = ("read", "glob", "grep", "ls")
-_RESERVED_MCP = ("codescan",)
+_CLAIM_SEAT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?")
+CLAIM = ".gather.lock"      # this stage's in-progress marker on disk
 
 # A path with any of these is a glob to the daemon's pre-fill reader, which runs
 # the glob tool and refuses the child when it matches nothing (rafiki
@@ -136,96 +133,69 @@ def claim_holder(path):
     reported as such rather than raised: the refusal is what matters."""
     try:
         doc = json.loads(path.read_text())
-    except (OSError, UnicodeError, json.JSONDecodeError) as e:
+    except (OSError, json.JSONDecodeError) as e:
         return f"marker unreadable: {e}"
-    if not isinstance(doc, dict):
-        return "marker unreadable: expected an object"
     return f"pid {doc.get('pid')} since {doc.get('at')}"
 
 
-class RunClaim:
-    """One O_EXCL owner. Retain the fd, so a replaced path cannot reuse its inode."""
-
-    def __init__(self, path, fd, marker):
-        self.path, self.fd, self.marker = path, fd, marker
-
-    def owns_path(self):
-        if self.fd is None:
-            return False
-        try:
-            return os.path.samestat(os.fstat(self.fd), self.path.lstat())
-        except FileNotFoundError:
-            return False
-
-    def release(self):
-        if self.fd is not None:
-            try:
-                if self.owns_path():
-                    os.unlink(self.path)
-            finally:
-                fd, self.fd = self.fd, None
-                os.close(fd)
-
-
-def release_run_claim(rdir, claim):
-    try:
-        claim.release()
-    except OSError as e:
-        record_friction(rdir, {"kind": "claim-release-failed", "note": f"{claim.path}: {e}"})
-
-
-def acquire_run_claim(rdir, run, stage):
-    """Serialize fresh-run writers before any of them reads or changes status."""
+def claim_gather(rdir, run):
+    """Take this run for a gather, and record that it is taken. Two concurrent
+    gathers would both pass the status guard and both rewrite packet/, so the
+    claim file is created with O_EXCL: the loser gets a Fail naming the run and
+    the holder. The status is then read and checked under the claim, never before
+    it: a state another invocation wrote while this one waited for the claim must
+    not be saved back over by a stale dict. A refusal gives the claim back. The
+    claim is mirrored into state.json, where an operator can see it. Returns the
+    claim file to release."""
     path = rdir / CLAIM
-    marker = {"stage": stage, "pid": os.getpid(), "at": now_iso()}
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     except FileExistsError:
-        raise Fail(f"run {run['run_id']}: {path} is held ({claim_holder(path)}). Wait for its owner; "
-                   f"remove it only after verifying the owner is dead") from None
+        raise Fail(f"run {run['run_id']}: a gather is already in progress "
+                   f"({claim_holder(path)}). Wait for it; if that process is gone, remove {path}") from None
     except OSError as e:
-        raise Fail(f"run {run['run_id']}: cannot take the run claim at {path}: {e}") from e
-    claim = RunClaim(path, fd, marker)
-    try:
-        with os.fdopen(os.dup(fd), "w") as f:
-            f.write(json.dumps(marker, sort_keys=True) + "\n")
-        legacy = rdir / LEGACY_GATHER_CLAIM
-        if legacy.exists():
-            raise Fail(f"run {run['run_id']}: {legacy} is held by a gather ({claim_holder(legacy)})")
-    except BaseException:
-        release_run_claim(rdir, claim)
-        raise
-    return claim
-
-
-def claim_gather(rdir, run):
-    claim = acquire_run_claim(rdir, run, "gather")
+        raise Fail(f"run {run['run_id']}: cannot take the gather claim at {path}: {e}") from e
+    at = now_iso()
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps({"stage": "gather", "pid": os.getpid(), "at": at}, sort_keys=True) + "\n")
     try:
         state = pr_state.load_state(rdir)
         if state.get("status") != "gathering":
             raise Fail(f"run {run['run_id']} is {state.get('status')}; a packet is only built while a run is "
                        f"gathering. Confirm or abort this run, or start a new one: packet/ is the packet its "
                        f"review and verify attempts were run against, so it is never rewritten")
-        state["in_progress"] = claim.marker
+        state["in_progress"] = {"stage": "gather", "pid": os.getpid(), "at": at}
         pr_state.save_state(rdir, state)
-    except BaseException:
-        release_gather(rdir, claim)
+    except Fail:
+        # The claim is ours and we are declining it, or the save that mirrors it
+        # into state.json failed: give it back either way, so a failure here
+        # never strands the run for every later invocation. The error itself is
+        # re-raised, so the caller still sees what went wrong.
+        release_gather(rdir, path)
         raise
-    return claim
+    return path
 
 
-def release_gather(rdir, claim):
-    """Clear our state mirror before the next owner can read or write state."""
+def release_gather(rdir, path):
+    """Give the claim back. Best effort: it runs in a finally (and from the
+    refusal path), and a failure here must not replace the error that brought us
+    here. An unlink that fails for any other reason is recorded, not raised: the
+    claim file is then still on disk, and the next invocation's refusal names it."""
     try:
-        if claim.owns_path():
-            state = pr_state.load_state(rdir)
-            if state.get("in_progress") == claim.marker:
-                del state["in_progress"]
-                pr_state.save_state(rdir, state)
-    except (Fail, OSError) as e:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        record_friction(rdir, {"kind": "claim-release-failed",
+                               "note": f"{path}: {e}; the claim is still on disk and the next gather is "
+                                       f"refused until it is removed"})
+    try:
+        state = pr_state.load_state(rdir)
+        if state.get("in_progress"):
+            del state["in_progress"]
+            pr_state.save_state(rdir, state)
+    except Fail as e:
         print(f"gather: could not clear the in-progress marker ({e})")
-    finally:
-        release_run_claim(rdir, claim)
 
 
 def full_verify_config(pjson, mode):
@@ -314,38 +284,18 @@ def require_direct_model(model, what, *, kind=None):
         raise Fail(f"{what}: a claude-kind seat requires a direct anthropic/ model, got {model!r}")
 
 
-def _reserved_grant_digest(name, get):
-    """Validate an explicit grant, not SDK defaults (None means inheritance)."""
-    grant = {k: get(k) for k in presets.SEAT_FIELDS}
-    if grant["kind"] not in (None, "", "fundi"):
+def _validate_reserved_grant(name, get):
+    if get("kind") != "fundi":
         raise Fail(f"preset {name}: reserved claim seats must be fundi")
-    grant["kind"] = "fundi"
-    for field, allowed in (("tools", _RESERVED_TOOLS), ("mcp_servers", _RESERVED_MCP), ("skills", ())):
-        values = grant[field]
+    for field, allowed in (("tools", ("read", "glob", "grep", "ls")), ("mcp_servers", ("codescan",))):
+        values = get(field)
         if not isinstance(values, (list, tuple)):
-            values = getattr(values, "items", None)  # SDK StringList, including explicit empty
-        if not isinstance(values, (list, tuple)) or any(v not in allowed for v in values):
+            values = getattr(values, "items", None)  # SDK StringList
+        if not isinstance(values, (list, tuple)) or any(value not in allowed for value in values):
             raise Fail(f"preset {name}: {field} must be an explicit subset of {list(allowed)}")
-        grant[field] = sorted(set(values))
-    if grant["context_files"] is not False:
-        raise Fail(f"preset {name}: context_files must be false")
-    for field in ("max_children", "max_depth"):
-        if type(grant[field]) is not int or grant[field] != 0:
-            raise Fail(f"preset {name}: {field} must be zero")
-    body = json.dumps(grant, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(body.encode()).hexdigest()
-
-
-def check_reserved_seat(rk, name, expected):
-    """Recheck immediately before dispatch. A reserved seat needs a vetted snapshot."""
-    if name not in RESERVED_CLAIM_SEATS:
-        return
-    if not expected or not expected.get("grant_digest"):
-        raise Fail(f"preset {name}: no validated reserved seat snapshot; gather a new run")
-    live = seat_presets(rk, {}, claim_verify=True, selected=[name])[name]
-    # The context window may have been filled from the separate model catalog.
-    if any(live[key] != expected.get(key) for key in ("version", "kind", "model", "max_cost", "grant_digest")):
-        raise Fail(f"preset {name} changed since preflight; gather a new run")
+    max_children = get("max_children")
+    if type(max_children) is not int or max_children != 0:
+        raise Fail(f"preset {name}: max_children must be zero")
 
 
 def seat_presets(rk, pjson, *, claim_verify=False, selected=None):
@@ -377,7 +327,7 @@ def seat_presets(rk, pjson, *, claim_verify=False, selected=None):
         }
         if claim_verify:
             if name in RESERVED_CLAIM_SEATS:
-                out[name]["grant_digest"] = _reserved_grant_digest(name, get)
+                _validate_reserved_grant(name, get)
             kind, model = out[name]["kind"], out[name]["model"]
             if kind not in ("claude", "fundi"):
                 raise Fail(f"preset {name}: kind {kind!r} is not a review seat kind")
@@ -830,9 +780,6 @@ def build_packet(rk, home, rdir, *, lens_generic, model=None):
         changed_files="\n".join(run["files_changed"]) or "(no changed files in this run)",
         budget_tokens=str(CONTEXT_BUDGET_TOKENS)))
     seat = pjson["gather"]
-    if seats is not None:
-        for reserved in sorted(RESERVED_CLAIM_SEATS.intersection(seats)):
-            check_reserved_seat(rk, reserved, seats[reserved])
     context, notes = gather_context(rk, rdir, run, gather_files, instruction, seat, model=model)
     # A group that is not {name, paths} would meet a downstream `g.get` and crash
     # review, so a malformed answer is treated as having no groups at all, with

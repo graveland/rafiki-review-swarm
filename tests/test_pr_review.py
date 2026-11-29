@@ -797,6 +797,7 @@ def opted_in_review(fake_rafiki, tmp_path):
     fake_rafiki.presets = {
         seat: {"kind": "fundi", "model": "gptapi/gpt-sol-latest"} for seat in [*SEATS, pr_gather.MERGE_SEAT, *verifiers.values()]
     }
+    fake_rafiki.presets[pr_gather.MERGE_SEAT].update(tools=["read"], mcp_servers=[], max_children=0)
     seats = pr_gather.seat_presets(fake_rafiki, doc, claim_verify=True,
                                   selected=[*SEATS, pr_gather.MERGE_SEAT, *verifiers.values()])
     (rdir / "packet" / "manifest.json").write_text(json.dumps({

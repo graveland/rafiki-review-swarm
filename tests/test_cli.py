@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from review_swarm import cli, pr_gather, pr_lite, pr_state
+from review_swarm import cli, pr_lite, pr_state
 from review_swarm.common import Fail, PACKAGE, render_prompt
 from review_swarm.runs import Home
 
@@ -223,22 +223,20 @@ def test_launch_rejects_invalid_lite_policy_before_contacting_daemon(tmp_path, m
 
 @pytest.mark.parametrize(("status", "stage", "marker"), [
     ("gathering", "lite", "lite.lock"), ("lite-running", "lite", "lite.lock"),
-    ("gathering", "gather", ".gather.lock"), ("gathering", "gather", "lite.lock"),
-    ("reviewing", "review", "review.lock"),
+    ("gathering", "gather", ".gather.lock"), ("reviewing", "review", "review.lock"),
     ("verifying", "verify", "verify.lock"),
 ])
 def test_pr_abort_refuses_live_locks(tmp_path, capsys, status, stage, marker):
     home, rdir = make_run(tmp_path, estimate(), status=status)
     before = (rdir / "state.json").read_bytes()
     lock = rdir / marker
-    owner = json.dumps({"pid": 42, "stage": stage})
-    lock.write_text(owner)
+    lock.write_text('{"pid": 42}')
     assert cli.swarm_main(["--home", str(home.path), "--data", str(home.data), "pr", "abort", rdir.name]) == 1
     text = capsys.readouterr().err
     assert f"a {stage} is live ({marker}: pid 42" in text
     assert "Only remove a stale lock after verifying its owner process is dead" in text
     assert (rdir / "state.json").read_bytes() == before
-    assert lock.read_text() == owner
+    assert lock.read_text() == '{"pid": 42}'
 
 
 def test_pr_abort_recovers_lockless_lite_status_without_enabling_metrics(tmp_path, capsys):
@@ -256,11 +254,9 @@ def test_pr_abort_loses_race_without_releasing_lites_claim(tmp_path, monkeypatch
     _, run = home.load_run(rdir.name)
     acquire = pr_lite.acquire_lite
 
-    claims = []
-
     def race(directory, doc, *, stage="lite"):
         if stage == "abort":
-            claims.append(pr_lite.claim_lite(rdir, run))
+            pr_lite.claim_lite(rdir, run)
         return acquire(directory, doc, stage=stage)
 
     monkeypatch.setattr(pr_lite, "acquire_lite", race)
@@ -268,7 +264,6 @@ def test_pr_abort_loses_race_without_releasing_lites_claim(tmp_path, monkeypatch
         cli.pr_abort(home, SimpleNamespace(run=rdir.name))
     assert pr_state.load_state(rdir)["status"] == "lite-running"
     assert json.loads((rdir / pr_lite.CLAIM).read_text())["stage"] == "lite"
-    pr_gather.release_run_claim(rdir, claims[0])
 
 
 def test_pr_abort_holds_lite_claim_until_status_is_saved(tmp_path, monkeypatch):
@@ -280,9 +275,8 @@ def test_pr_abort_holds_lite_claim_until_status_is_saved(tmp_path, monkeypatch):
     def save_with_lite_start(directory, state):
         assert directory == rdir and state["status"] == "aborted"
         assert pr_state.load_state(rdir)["status"] == "gathering"
-        for claim in (pr_lite.claim_lite, pr_gather.claim_gather):
-            with pytest.raises(Fail, match=r"lite\.lock"):
-                claim(rdir, run)
+        with pytest.raises(Fail, match=r"lite\.lock"):
+            pr_lite.claim_lite(rdir, run)
         raced.append(True)
         save(directory, state)
 

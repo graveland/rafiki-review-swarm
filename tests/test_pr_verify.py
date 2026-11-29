@@ -1188,7 +1188,8 @@ def test_a_quality_finding_whose_lens_is_unknown_still_gets_the_quality_task(tmp
 ])
 def test_opted_in_full_verification_preflight_is_retryable(tmp_path, fake_rafiki, problem, message):
     direct = {"kind": "fundi", "model": "gptapi/gpt-test"}
-    fake_rafiki.presets.update({p: direct for p in (pr_verify.MERGER, *VERIFIERS.values())})
+    fake_rafiki.presets.update({p: direct for p in VERIFIERS.values()})
+    fake_rafiki.presets[pr_verify.MERGER] = dict(direct, tools=["read"], mcp_servers=[], max_children=0)
     pr = {"panel": PANEL, "verifiers": VERIFIERS, "verify": {}}
     kwargs = {}
     if problem == "model":

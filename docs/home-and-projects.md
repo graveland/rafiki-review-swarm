@@ -103,13 +103,14 @@ This file names the seats for the PR pipeline. `gather`, `finder`, `panel` and
 
 ### PR verification policy
 
-For a `pr` or `delta` run, put `"verify": {}` in `pr.json` to opt in both
+For a `pr` run, put `"verify": {}` in `pr.json` to opt in both
 tiers, or put the block inside `full` or `lite` to opt in just that tier.
 `full.verify` and `lite.verify` override top-level values key by key for their
-respective tiers. `delta` uses the full pipeline; `lite` supports `pr` and
-`design` only. An absent block leaves legacy verification in place. Design
-always uses legacy verification; whole-repository audit stages and their
-presets are separate.
+respective tiers. An absent block leaves legacy verification in place.
+`delta` always uses legacy verification in the full pipeline: its base is the
+previous review's head, not the original PR base. `lite` supports `pr` and
+`design` only. Design always uses legacy verification; whole-repository audit
+stages and their presets are separate.
 
 | Key | Meaning | Lite default | Full default |
 | --- | --- | --- | --- |
@@ -128,9 +129,13 @@ verdict. It can still refute a claim on head evidence or leave it unproven.
 refutations are included as raw findings.
 
 Lite uses `review-merge:merge`, `review-lite:verify-claude` and
-`review-lite:verify-gpt` in fresh children. Once opted in, every lite seat,
-including the gatherer and panel, must use a direct GPT (`gpt/`, `gptapi/`) or
-Claude (`anthropic/`) model route without a routing spec. Claude-kind seats
+`review-lite:verify-gpt` in fresh children. Full claim verification shares the
+merge seat. Claim preflight checks the live presets for these seats when used:
+kind `fundi`, an explicit tools subset of `read`, `glob`, `grep`, and `ls`, an
+explicit MCP server subset of `codescan`, and `max_children: 0`.
+Once opted in, every lite seat, including the gatherer and panel, must use a
+direct GPT (`gpt/`, `gptapi/`) or Claude (`anthropic/`) route without a routing
+spec. Claude-kind seats
 require `anthropic/`. An active daemon quota parking label keeps a child in its
 slot; terminal provider unavailability can trigger a retry on another eligible
 seat. A weaker retry is marked as a family fallback.
@@ -138,6 +143,16 @@ Same-family means actual source overlap, whether or not there was a retry.
 Required slots that cannot be filled may leave the claim `unproven`.
 Checks are instructed to read frozen evidence and not execute code. This is not
 a filesystem sandbox or a guarantee that the evidence cannot reveal its author.
+
+Choose either full `gather` or `lite` for a fresh run. They do not share an
+atomic claim, so the operator must never start both on the same run. Use a
+separate run to compare tiers.
+
+Lite needs at least one usable panel response, even if its findings list is
+empty. If none is usable, the run ends `lite-failed`. For cost reconciliation,
+`review/NN/state.json` records lite child IDs as keys in `children` when spawn
+returns, with `job` and `conversation_id` per child. Claim verification workers
+remain in the `children` map of `verify/NN/state.json`.
 
 `pr abort` refuses while `lite.lock` exists. The status `lite-running` alone
 is not a blocker: it can remain after the process and lock are gone. To stop
