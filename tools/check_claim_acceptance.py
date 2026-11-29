@@ -198,7 +198,7 @@ def read_alignment(path, cases, verdicts, raw):
     return by_case, by_ordinal, notes
 
 
-def recorded_verdict(row, cfg):
+def recorded_verdict(row, cfg, path):
     """Read required slots from published votes, without consulting job artifacts."""
     votes = {}
     for vote in row["votes"]:
@@ -215,8 +215,10 @@ def recorded_verdict(row, cfg):
     observed_s1 = [slot for slot, vote in votes.items()
                    if (vote["verdict"], vote["severity"]) == ("introduced", "S1")]
     outcome = (row["verdict"], row["severity"])
-    if missing or pr_claims.aggregate_votes(valid, required) != outcome:
-        outcome = None
+    if missing:
+        return None, missing, observed_s1
+    require(pr_claims.aggregate_votes(valid, required) == outcome, path,
+            f"{row['id']}: aggregate disagrees with recorded votes")
     return outcome, missing, observed_s1
 
 
@@ -235,7 +237,7 @@ def check(baseline, run, gold_path, alignment_path):
         cfg = pr_claims.verify_config({"verify": state["config"]}, "lite", "pr")
     except ValueError as exc:
         raise Fail(f"{vdir / 'state.json'}: {exc}") from exc
-    ballots = {r["id"]: recorded_verdict(r, cfg) for r in rows}
+    ballots = {r["id"]: recorded_verdict(r, cfg, vdir / "verdicts.jsonl") for r in rows}
     unions, claims_to_bugs = defaultdict(set), defaultdict(set)
     for case, ids in cases.items():
         slug = gold[case]["bug"]
@@ -245,7 +247,8 @@ def check(baseline, run, gold_path, alignment_path):
     overmerges = {cid for cid, slugs in claims_to_bugs.items() if len(slugs) > 1}
     print("Case | Expected | Claim: observed | Alignment | Rationale")
     s1_correct, s2_correct, false_introductions = 0, 0, []
-    incomplete_s1 = incomplete_s2 = False
+    wrong_s1 = incomplete_s1 = incomplete_s2 = False
+    possible_s2 = 0
     for case, (expected, _) in REFERENCE.items():
         slug, stratum = gold[case]["bug"], gold[case]["stratum"]
         ids = sorted(unions[slug])
@@ -254,7 +257,8 @@ def check(baseline, run, gold_path, alignment_path):
         ambiguous = bool(overmerges.intersection(ids))
         incomplete = None in verdicts
         accepted = {expected, "unproven"} if case in {"A", "C", "G"} else {expected}
-        correct = bool(ids) and not ambiguous and all(v in accepted for v in verdicts)
+        wrong = not ids or ambiguous or any(v is not None and v not in accepted for v in verdicts)
+        correct = not wrong and not incomplete
         tags = (["missing"] if not ids else []) + (["ambiguous"] if ambiguous else []) + (
             ["split"] if len(ids) > 1 else [])
         observed = [f"{cid}: {v or 'UNMEASURED'} (missing required slots: {ballots[cid][1]})"
@@ -263,16 +267,18 @@ def check(baseline, run, gold_path, alignment_path):
               + f" | {', '.join(tags) or 'matched'} | {notes.get(case, '')}")
         if stratum == "S1":
             s1_correct += correct
+            wrong_s1 |= wrong
             incomplete_s1 |= incomplete
         else:
             s2_correct += correct
+            # A split with a measured wrong part cannot become correct by filling its gaps.
+            possible_s2 += not wrong
             incomplete_s2 |= incomplete
             if expected == "not-real" and "introduced" in verdicts:
                 false_introductions.append(case)
     introduced_s1 = [cid for cid, (v, _, _) in ballots.items() if v == ("introduced", "S1")]
     raw_s1 = [f"{cid}/slot {slot}" for cid, (_, _, slots) in ballots.items() for slot in slots]
-    s1_slugs = {e["bug"] for e in gold.values() if e["stratum"] == "S1"}
-    s1_claims = set().union(*(unions[slug] for slug in s1_slugs))
+    s1_claims = {cid for ids in ordinals.values() for cid in ids}
     missing = [n for n, ids in ordinals.items() if not ids]
     ratio = len(raw) / len(rows) if rows else None
     print(f"Baseline: {baseline_raw} raw candidates / {baseline_members} distinct legacy members")
@@ -306,11 +312,11 @@ def check(baseline, run, gold_path, alignment_path):
     criteria = (
         ("compression not accepted", ratio is not None and ratio >= 2 and not missing
          and len(s1_claims) <= 10),
-        ("S1 classification blocker", None if incomplete_s1 else s1_correct == 7),
+        ("S1 classification blocker", False if wrong_s1 else None if incomplete_s1 else True),
         ("introduced S1 blocker", False if introduced_s1 else
          None if any(v is None for v, _, _ in ballots.values()) else True),
-        ("S2 classification tuning", False if false_introductions else
-         None if incomplete_s2 else s2_correct >= 8),
+        ("S2 classification tuning", False if false_introductions or possible_s2 < 8 else
+         None if incomplete_s2 else True),
         ("all-child cost tuning", None if cost_ratio is None else cost_ratio <= 2.5),
     )
     for i, (label, passed) in enumerate(criteria, 1):

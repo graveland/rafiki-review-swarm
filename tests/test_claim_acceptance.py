@@ -237,6 +237,24 @@ def test_compression_also_caps_distinct_s1_claims_with_full_ordinal_coverage(cal
     assert "1. FAIL" in text and text.count(". PASS:") == 4
 
 
+def test_compression_excludes_claims_mapped_only_to_s2_alias(calibration, capsys):
+    _, _, _, _, blocks, doc, save = calibration
+    alias = "S2-53"
+    verdict, severity, members = blocks[int(doc["cases"]["D"][0][1:]) - 1]
+    doc["cases"][alias] = []
+    for i in range(4):
+        n = len(blocks) + 1
+        blocks.append((verdict, severity, [dict(m, id=f"Z-alias-{i}", line=n) for m in members]))
+        doc["cases"][alias].append(f"C{n:02d}")
+    save()
+    assert run_cli(calibration) == 0
+    text = capsys.readouterr().out
+    assert "23/23 historical S1 ordinals in 7 distinct claims" in text
+    for case in ("D", alias):
+        line = next(line for line in text.splitlines() if line.startswith(f"{case} |"))
+        assert "split" in line and all(f"{cid}: pre-existing" in line for cid in doc["cases"][alias])
+
+
 @pytest.mark.parametrize("case, alias, wrong", [("D", "S2-53", "introduced"), ("C", "S2-30", "introduced")])
 def test_repeated_slug_checks_every_split_part(calibration, capsys, case, alias, wrong):
     _, _, _, _, blocks, doc, save = calibration
@@ -257,7 +275,6 @@ def test_repeated_slug_checks_every_split_part(calibration, capsys, case, alias,
 
 @pytest.mark.parametrize("case, damage, missing", [
     ("A", "failed", 1), ("B", "bad_shape", 1), ("F", "no_votes", 1),
-    ("D", "wrong_verdict", 0),
 ])
 def test_unmeasured_vote_is_not_classification_failure_or_pass(calibration, capsys, case, damage, missing):
     _, fresh, _, _, _, doc, _ = calibration
@@ -270,15 +287,50 @@ def test_unmeasured_vote_is_not_classification_failure_or_pass(calibration, caps
         row.update(verdict="unproven", severity="none")
     elif damage == "bad_shape":
         row["votes"][0]["trigger"] = ""
-    elif damage == "no_votes":
-        row["votes"] = []
     else:
-        row.update(verdict="unproven", severity="none")
+        row["votes"] = []
     write_jsonl(vp, rows)
     assert run_cli(calibration) == 1
     text = capsys.readouterr().out
     assert "2. UNMEASURED:" in text and "3. UNMEASURED:" in text
     assert f"{cid}: UNMEASURED (missing required slots: {missing})" in text
+
+
+def test_aggregate_vote_disagreement_blocks_instead_of_reporting_missing_slots(calibration, capsys):
+    _, fresh, _, _, _, doc, _ = calibration
+    cid, = doc["cases"]["D"]
+    vp = fresh / "verify/01/verdicts.jsonl"
+    rows = read_jsonl(vp)
+    next(r for r in rows if r["id"] == cid).update(verdict="unproven", severity="none")
+    write_jsonl(vp, rows)
+    assert run_cli(calibration) == 1
+    text = capsys.readouterr().out
+    assert "BLOCKED:" in text and f"{cid}: aggregate disagrees with recorded votes" in text
+    assert "missing required slots" not in text
+
+
+@pytest.mark.parametrize("wrong_cases, gap, criterion, expected", [
+    (("B",), "E", 2, "FAIL"),
+    (("S2-24", "S2-50", "S2-74", "S2-91"), "S2-35", 4, "FAIL"),
+    (("S2-24", "S2-50", "S2-74"), "S2-35", 4, "UNMEASURED"),
+    (("S2-48",), "S2-35", 4, "FAIL"),
+])
+def test_classification_gap_does_not_hide_decisive_failure(
+        calibration, capsys, wrong_cases, gap, criterion, expected):
+    _, fresh, _, _, blocks, doc, save = calibration
+    for case in wrong_cases:
+        if case == "S2-48":
+            set_label(blocks, doc["cases"][case][0], "introduced", "S2")
+        else:
+            set_label(blocks, doc["cases"][case][0], "unproven")
+    save()
+    vp = fresh / "verify/01/verdicts.jsonl"
+    rows = read_jsonl(vp)
+    cid, = doc["cases"][gap]
+    next(r for r in rows if r["id"] == cid)["votes"] = []
+    write_jsonl(vp, rows)
+    assert run_cli(calibration) == 1
+    assert f"{criterion}. {expected}:" in capsys.readouterr().out
 
 
 def test_first_s1_requires_escalation_even_without_recorded_slot_two(calibration, capsys):
