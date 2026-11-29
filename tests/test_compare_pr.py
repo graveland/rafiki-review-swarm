@@ -648,3 +648,95 @@ def test_a_reviewed_negative_bug_never_credits_an_introduction(tmp_path, conflic
     else:
         assert row["precision"] == 0 and row["classification_accuracy"] == 0
         assert row["classification"][0]["observed"] == ["introduced"]
+
+
+@pytest.mark.parametrize("old_sheet", [False, True])
+def test_human_wrong_overrides_gold_without_changing_triage_disposition(tmp_path, old_sheet):
+    from types import SimpleNamespace
+
+    home = make_home(tmp_path, [gold_entry("known", titles=("Exact",))])
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id)
+    write_claim_attempt(rdir / "verify/01", [
+        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "Exact")]),
+    ])
+    args = SimpleNamespace(run=run_id, verify="01")
+    analysis.grade(home, args)
+    key = "verify/01/C01"
+    sheet = rdir / "grades.jsonl"
+    records = analysis.sheet_records(rdir)
+    claim = next(g for g in records if g["issue"] == key)
+    assert claim["grade"] == "" and "bug" not in claim and "graded_by" not in claim
+    assert claim["gold_grade"] == "real" and claim["gold_bug"] == "known"
+    if old_sheet:
+        del claim["gold_grade"], claim["gold_bug"]
+        claim.update(grade="real", bug="known", graded_by="gold:mgo-720")
+        write_jsonl(sheet, records)
+    analysis.set_disposition(rdir, key, "disagree")
+    assert one_row(home, run_id)["precision"] == 1  # Triage is not calibration.
+    records = analysis.sheet_records(rdir)
+    next(g for g in records if g["issue"] == key)["grade"] = "wrong"
+    write_jsonl(sheet, records)
+    for regrade in (False, True):
+        if regrade:
+            analysis.grade(home, args)
+        row = one_row(home, run_id)
+        assert row["precision"] == row["recall"] == 0 and row["gold_detected"] == []
+        saved = next(g for g in analysis.sheet_records(rdir) if g["issue"] == key)
+        assert saved["grade"] == "wrong" and saved["disposition"] == "disagree"
+
+
+def test_explicit_missing_case_measures_nonempty_recall_and_survives_regrade(tmp_path):
+    from types import SimpleNamespace
+
+    gold = [dict(gold_entry("reported", titles=("Exact",)), case="A"),
+            dict(gold_entry("omitted", titles=("Omitted",)), case="B")]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    unrelated = {"issue": "verify/01/C01", "grade": "wrong", "disposition": "agree"}
+    other_attempt = {"issue": "verify/01/gold/case/B", "alignment_review": "missing"}
+    rdir = make_run(home, run_id, grades=[unrelated, other_attempt])
+    write_claim_attempt(rdir / "verify/02", [
+        ("introduced", "S2", [member("pkg/a.go", 100, "confirmed", "Exact")]),
+    ])
+    args = SimpleNamespace(run=run_id, verify="02")
+    analysis.grade(home, args)
+    row = one_row(home, run_id)
+    assert row["recall"] is None and row["classification_accuracy"] is None
+    assert row["classification"][1]["status"] == "unaligned"
+    records = analysis.sheet_records(rdir)
+    missing = next(g for g in records if g["issue"] == "verify/02/gold/case/B")
+    assert missing["alignment_review"] == ""
+    missing.update(alignment_review="missing", note="Reviewed every claim; none reports B.")
+    write_jsonl(rdir / "grades.jsonl", records)
+    analysis.grade(home, args)
+    saved = analysis.sheet_records(rdir)
+    assert unrelated in saved and other_attempt in saved and missing in saved
+    row = one_row(home, run_id)
+    assert row["raw_rows"] == 1 and row["gold_detected"] == ["reported"]
+    assert row["recall"] == row["classification_accuracy"] == 0.5
+    assert row["classification"][1]["status"] == "missing" and row["classification"][1]["reviewed_missing"]
+    assert row["classification"][1]["observed"] == []
+
+
+@pytest.mark.parametrize("overmerge", [False, True])
+def test_reviewed_bug_resolves_shared_exact_identity_but_not_a_distinct_member(tmp_path, overmerge):
+    gold = [gold_entry("alpha", titles=("Shared",)),
+            gold_entry("beta", grade="wrong", titles=("Shared", "Beta only"))]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    key = "verify/01/C01"
+    rdir = make_run(home, run_id)
+    findings = [member("pkg/a.go", 100, "confirmed", "Shared")]
+    if overmerge:
+        findings.append(member("pkg/a.go", 100, "confirmed", "Beta only"))
+    write_claim_attempt(rdir / "verify/01", [("introduced", "S2", findings)])
+    assert one_row(home, run_id)["alignment_suggestions"]["C01"]["ambiguous"]
+    write_jsonl(rdir / "grades.jsonl", [{"issue": key, "grade": "real", "bug": "alpha"}])
+    row = one_row(home, run_id)
+    assert row["introduced_without_grade_or_exact_gold"] == 0
+    assert row["alignment_suggestions"]["C01"]["ambiguous"] == overmerge
+    assert row["precision"] == (None if overmerge else 1)
+    assert row["recall"] == (None if overmerge else 1)
+    assert [c["status"] for c in row["classification"]] == (
+        ["ambiguous", "ambiguous"] if overmerge else ["matched", "unaligned"])

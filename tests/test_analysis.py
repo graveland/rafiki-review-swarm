@@ -90,7 +90,8 @@ def test_claim_grade_is_attempt_scoped_and_preserves_human_annotations(tmp_path)
     analysis.grade(home, SimpleNamespace(run=run_id, verify="02"))
     first = {g["issue"]: g for g in analysis.sheet_records(rdir)}
     assert first[old["issue"]] == old and first[other["issue"]] == other
-    assert first["verify/02/C01"]["grade"] == "real"
+    assert first["verify/02/C01"]["grade"] == ""
+    assert first["verify/02/C01"]["gold_grade"] == "real"
     assert first["verify/02/C01"]["gold_expected_verdict"] == "introduced"
     assert "expected_verdict" not in first["verify/02/C01"]
     assert first["verify/02/C01"]["actual_verdict"] == "unproven"
@@ -100,4 +101,4 @@ def test_claim_grade_is_attempt_scoped_and_preserves_human_annotations(tmp_path)
     result = {g["issue"]: g for g in analysis.sheet_records(rdir)}
     assert result[old["issue"]]["grade"] == "wrong" and result[old["issue"]]["note"] == "human"
     assert result["verify/02/C01"]["disposition"] == "need-info"
-    assert result["verify/02/C01"]["note"] == "new note" and len(result) == 5
+    assert result["verify/02/C01"]["note"] == "new note" and len(result) == 7
