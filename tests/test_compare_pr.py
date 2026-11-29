@@ -829,11 +829,17 @@ def test_explicit_missing_case_measures_nonempty_recall_and_survives_regrade(tmp
     assert row["classification"][1]["observed"] == []
 
 
-@pytest.mark.parametrize("second_title", [None, "Beta only", "Alpha only"])
-def test_reviewed_bug_resolves_shared_exact_identity_but_not_a_distinct_member(tmp_path, second_title):
+@pytest.mark.parametrize("reviewed, second_title", [
+    ("alpha", None), ("beta", None), ("alpha", "Beta only"), ("alpha", "Alpha only"),
+])
+@pytest.mark.parametrize("beta_fields", [
+    {"grade": "wrong"}, {"expected_verdict": "not-real"}, {"expected_verdict": "pre-existing"},
+], ids=["legacy-wrong", "not-real", "pre-existing"])
+def test_reviewed_bug_resolves_shared_exact_identity_but_not_a_distinct_member(
+        tmp_path, reviewed, second_title, beta_fields):
     overmerge = second_title is not None
     gold = [gold_entry("alpha", titles=("Shared", "Alpha only")),
-            gold_entry("beta", grade="wrong", titles=("Shared", "Beta only"))]
+            {**gold_entry("beta", titles=("Shared", "Beta only")), **beta_fields}]
     home = make_home(tmp_path, gold)
     run_id = "20260101-000001"
     key = "verify/01/C01"
@@ -845,25 +851,59 @@ def test_reviewed_bug_resolves_shared_exact_identity_but_not_a_distinct_member(t
     assert one_row(home, run_id)["alignment_suggestions"]["C01"]["ambiguous"]
     analysis.grade(home, SimpleNamespace(run=run_id, verify="01"))
     records = analysis.sheet_records(rdir)
-    next(g for g in records if g["issue"] == key).update(grade="real", bug="alpha")
+    next(g for g in records if g["issue"] == key).update(grade="real", bug=reviewed)
     write_jsonl(rdir / "grades.jsonl", records)
     row = one_row(home, run_id)
+    detected = not overmerge and reviewed == "alpha"
     assert row["introduced_without_grade_or_exact_gold"] == 0
-    assert row["alignment_suggestions"]["C01"]["ambiguous"] == overmerge
-    assert row["precision"] == (0 if overmerge else 1)
-    assert row["recall"] == (None if overmerge else 1)
-    assert [c["status"] for c in row["classification"]] == (
-        ["ambiguous", "ambiguous"] if overmerge else ["matched", "unaligned"])
+    assert row["precision"] == row["precision_numerator"] == int(detected)
+    assert row["recall"] == (1 if detected else None)
+    assert row["gold_detected"] == (["alpha"] if detected else [])
+    assert row["gold_matched"] == ([] if overmerge else [reviewed])
+    proposal = row["alignment_suggestions"]["C01"]
+    assert proposal["reviewed_bug"] == reviewed
+    assert proposal["ambiguous"] == overmerge and not proposal["rejected"]
+    assert proposal["bug"] == (None if overmerge else reviewed)
+    assert proposal["alignment_issue"] == (
+        "reviewed bug conflicts with an exact member identity" if overmerge else None)
+    for case in row["classification"]:
+        hit = not overmerge and case["bug"] == reviewed
+        assert case["status"] == ("ambiguous" if overmerge else "matched" if hit else "unaligned")
+        assert case["observed"] == (["introduced"] if hit else [])
+        assert case["suggestions"] == ["C01"]
+
+
+def test_reviewed_legacy_wrong_gold_vetoes_without_an_exact_hit(tmp_path):
+    gold = [gold_entry("alpha", titles=("Alpha",)),
+            gold_entry("beta", grade="wrong", titles=("Beta",), locations=("z.go:1",))]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id, grades=[{"issue": "verify/01/C01", "grade": "real", "bug": "beta"}])
+    write_claim_attempt(rdir / "verify/01", [
+        ("introduced", "S2", [member("q.go", 100, "confirmed", "Unmatched title")]),
+    ])
+    row = one_row(home, run_id)
+    assert row["precision"] == row["precision_numerator"] == 0
+    assert row["precision_denominator"] == 1 and row["recall"] is None
+    assert row["gold_matched"] == ["beta"] and row["gold_detected"] == []
+    proposal = row["alignment_suggestions"]["C01"]
+    assert proposal["exact"] == {} and proposal["bug"] == "beta" and proposal["alignment_issue"] is None
+    beta = next(c for c in row["classification"] if c["bug"] == "beta")
+    assert beta["status"] == "matched" and beta["expected"] is None and beta["observed"] == ["introduced"]
 
 
 @pytest.mark.parametrize("has_clean_claim", [False, True])
-@pytest.mark.parametrize("beta_verdict", ["introduced", "not-real", "pre-existing", "legacy-wrong", "legacy-nit"])
-def test_graded_overmerge_precision_depends_on_member_gold(tmp_path, has_clean_claim, beta_verdict):
+@pytest.mark.parametrize("beta_fields", [
+    {"expected_verdict": "introduced"}, {"expected_verdict": "not-real"}, {"expected_verdict": "pre-existing"},
+    {"grade": "wrong"}, {"grade": "nit"},
+    {"grade": "wrong", "expected_verdict": None}, {"grade": "nit", "expected_verdict": None},
+    {"grade": "wrong", "expected_verdict": ""}, {"grade": "nit", "expected_verdict": ""},
+], ids=["introduced", "not-real", "pre-existing", "legacy-wrong", "legacy-nit",
+        "null-wrong", "null-nit", "empty-wrong", "empty-nit"])
+def test_graded_overmerge_precision_depends_on_member_gold(tmp_path, has_clean_claim, beta_fields):
     gold = [gold_entry(slug, titles=(slug,)) for slug in ("alpha", "beta", "clean")]
-    if beta_verdict.startswith("legacy-"):
-        gold[1]["grade"] = beta_verdict.removeprefix("legacy-")
-    else:
-        gold[1]["expected_verdict"] = beta_verdict
+    gold[1].update(beta_fields)
+    beta_verdict = beta_fields.get("expected_verdict")
     home = make_home(tmp_path, gold)
     run_id = "20260101-000001"
     rdir = make_run(home, run_id)
@@ -890,8 +930,7 @@ def test_graded_overmerge_precision_depends_on_member_gold(tmp_path, has_clean_c
         rejected = grade == "wrong" and beta_verdict == "introduced"
         assert proposal["bug"] is None and proposal["ambiguous"] == (not rejected)
         assert proposal["rejected"] == rejected
-        assert row["classification"][1]["expected"] == (
-            None if beta_verdict.startswith("legacy-") else beta_verdict)
+        assert row["classification"][1]["expected"] == beta_verdict
         assert row["classification"][1]["status"] == ("unaligned" if rejected else "ambiguous")
 
 

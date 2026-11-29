@@ -807,13 +807,12 @@ def resolve_alignment(proposal, record, expected_by_slug, positives, legacy_nega
     if rejected:
         reason = f"alignment rejected by human {human_rejection}"
         issue = f"{issue}; {reason}" if invalid_human else reason
-    # Exact or reviewed gold can veto precision without a resolved alignment.
-    # Legacy grades carry no classification label. If a human successfully
-    # disambiguates a shared identity, a legacy alternative is not a hit.
-    nonpositive_gold = any(expected not in (None, "", "introduced")
-                           for candidate in strong for expected in expected_by_slug[candidate])
-    legacy_hits = strong if issue else {slug}
-    nonpositive_gold |= bool(legacy_hits & legacy_negatives)
+    # Once resolved, only the aligned slug can veto precision. If alignment
+    # is unresolved, any exact or reviewed gold candidate can still veto it.
+    hits = {slug} if slug and not issue else strong
+    nonpositive_gold = bool(hits & legacy_negatives) or any(
+        expected not in (None, "", "introduced")
+        for candidate in hits for expected in expected_by_slug[candidate])
     return {**proposal, "bug": None if issue else slug,
             "reviewed_bug": human, "ambiguous": bool(issue) and not rejected,
             "rejected": rejected, "alignment_issue": issue}, nonpositive_gold
@@ -824,7 +823,7 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
     expected_by_slug = {slug: {expected_verdict(e) for e in entries} for slug, entries in by_slug.items()}
     positives = {slug for slug, expected in expected_by_slug.items() if expected == {"introduced"}}
     legacy_negatives = {slug for slug, entries in by_slug.items() if any(
-        "expected_verdict" not in e and e.get("grade") in ("wrong", "nit") for e in entries)}
+        expected_verdict(e) in (None, "") and e.get("grade") in ("wrong", "nit") for e in entries)}
     counts = dict.fromkeys((*pr_claims.VOTE_VERDICTS, "contested"), 0)
     matched, detected = set(), set()
     numerator = evidence = 0
