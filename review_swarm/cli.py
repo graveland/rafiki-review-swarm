@@ -376,6 +376,9 @@ def pr_abort(home, args):
         fresh = pr_state.load_state(rdir)
         abortable(rdir, run, fresh, holds_lite_claim=True)
         was = fresh.get("status")
+        if was in ("lite-running", "lite-failed"):
+            # Keep lite provenance even if the child died before creating an attempt.
+            fresh["aborted_from"] = was
         fresh["status"] = "aborted"
         pr_state.save_state(rdir, fresh)
     finally:
@@ -396,8 +399,8 @@ def abortable(rdir, run, state, *, holds_lite_claim=False):
     if live:
         raise Fail(f"run {run['run_id']}: {live}, so an abort now would be overwritten when that stage "
                    f"saves the status it read at its start. Stop the run's children first "
-                   f"(`review-swarm stop {run['run_id']}`) or wait for it to finish. A marker left "
-                   f"by a process that is gone needs investigation before retrying")
+                   f"(`review-swarm stop {run['run_id']}`) or wait for it to finish. Only remove a stale lock "
+                   f"after verifying its owner process is dead, then retry the abort")
     if state.get("status") == "done":
         # A done run is the record its attempts and its report point at: rewriting
         # its status would be editing a finished run.
@@ -405,10 +408,8 @@ def abortable(rdir, run, state, *, holds_lite_claim=False):
 
 
 def live_stage(rdir, state, *, holds_lite_claim=False):
-    """The stage live on this run, as a phrase for the refusal, or None. Both the
-    claim file and the state marker are checked: the marker is what a process that
-    died between the two leaves behind, and the file is what a stage holds before
-    its first save."""
+    """Describe a live stage, or return None. For lite, only its exclusive claim
+    establishes liveness: lite-running can outlive the process and lock."""
     for stage, name in (("gather", pr_gather.CLAIM), ("review", pr_review.CLAIM),
                         ("verify", pr_verify.CLAIM), ("lite", pr_lite.CLAIM)):
         if stage == "lite" and holds_lite_claim:
@@ -420,8 +421,6 @@ def live_stage(rdir, state, *, holds_lite_claim=False):
         m = state.get(key)
         if isinstance(m, dict):
             return f"a {stage} is live (state.json {key}: pid {m.get('pid')}, at {m.get('at')})"
-    if state.get("status") == "lite-running":
-        return "a lite is live (state.json status: lite-running)"
     return None
 
 

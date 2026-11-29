@@ -82,7 +82,10 @@ def grade(home, args):
     selected = list(dict.fromkeys(nn.strip() for nn in args.verify.split(",")))
     if any(not nn.isdecimal() for nn in selected):
         raise Fail(f"{rdir / 'verify'}: expected numeric attempt names")
+    require_complete_lite(rdir)
     states = {nn: verify_attempt_state(rdir / "verify" / nn) for nn in selected}
+    for state in states.values():
+        require_complete_lite(rdir, state)
     if any(st.get("format") == pr_claims.FORMAT for st in states.values()):
         if not all(st.get("format") == pr_claims.FORMAT for st in states.values()):
             raise Fail("grade claim-v1 and legacy attempts separately")
@@ -474,8 +477,9 @@ def latest_attempt(rdir):
     return None
 
 
-def read_verify_attempt(vdir):
-    state = verify_attempt_state(vdir)
+def read_verify_attempt(vdir, state=None):
+    if state is None:
+        state = verify_attempt_state(vdir)
     if state.get("format") == pr_claims.FORMAT:
         rows, raw = claim_rows(vdir)
         return state, rows, raw
@@ -1005,13 +1009,17 @@ def grade_claims(home, rdir, run, attempts):
     print(f"grade in: {rdir / 'grades.jsonl'}   (readable: {rdir / 'grades.md'})")
 
 
-def require_complete_lite(rdir, vst):
-    """A finished verify attempt is not a completed lite run."""
-    state_path = rdir / "state.json"
-    if not state_path.exists():
+def require_complete_lite(rdir, vst=None):
+    """Refuse incomplete lite runs, even before an attempt exists. Old layouts
+    without top-level state keep their original artifact-based behavior."""
+    if not (rdir / "state.json").exists():
         return
-    status = pr_state.load_state(rdir).get("status")
-    if status in ("lite-running", "lite-failed") or (vst.get("stage") == "lite" and status != "done"):
+    state = pr_state.load_state(rdir)
+    status = state.get("status")
+    incomplete = ("lite-running", "lite-failed")
+    if (status in incomplete
+            or (status == "aborted" and state.get("aborted_from") in incomplete)
+            or ((vst or {}).get("stage") == "lite" and status != "done")):
         raise Fail(f"run {rdir.name}: top-level status is {status!r}, not done; "
                    "lite is incomplete, and any verify artifacts are retained for inspection")
 
@@ -1035,15 +1043,18 @@ def compare_pr(home, runs) -> list[dict]:
     empty attempt or a human-reviewed missing case). Classification compares
     exact verdict labels, not the acceptance gate's allowed alternatives.
     Evidence counts describe partial comparisons when ratios are unavailable.
+    An incomplete lite run is refused, not returned as a metrics row.
     """
     rows = []
     for run_id in runs:
         rdir, run = home.load_run(run_id)
-        manifest = read_json_or_none(rdir / "packet" / "manifest.json", "the packet manifest")
+        require_complete_lite(rdir)
         vdir = latest_attempt(rdir)
         attempt = vdir.name if vdir is not None else None
-        vst, vrows, raw = read_verify_attempt(vdir) if vdir is not None else ({}, [], {})
+        vst = verify_attempt_state(vdir) if vdir is not None else {}
         require_complete_lite(rdir, vst)
+        _, vrows, raw = read_verify_attempt(vdir, vst) if vdir is not None else ({}, [], {})
+        manifest = read_json_or_none(rdir / "packet" / "manifest.json", "the packet manifest")
         chain = graded_chain(rdir, attempt)
         friction, friction_untagged = friction_count(rdir, chain)
         is_claim = vst.get("format") == pr_claims.FORMAT

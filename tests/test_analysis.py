@@ -102,3 +102,27 @@ def test_claim_grade_is_attempt_scoped_and_preserves_human_annotations(tmp_path)
     assert result[old["issue"]]["grade"] == "wrong" and result[old["issue"]]["note"] == "human"
     assert result["verify/02/C01"]["disposition"] == "need-info"
     assert result["verify/02/C01"]["note"] == "new note" and len(result) == 7
+
+
+@pytest.mark.parametrize("top_state", [None, {"status": "aborted"}])
+def test_grade_preserves_legacy_audit_layout(tmp_path, top_state):
+    from types import SimpleNamespace
+
+    from tests.test_compare_pr import make_home, make_run, write_jsonl
+
+    home = make_home(tmp_path)
+    rdir = make_run(home, "20260101-000001")
+    run_file = rdir / "run.json"
+    run_file.write_text(json.dumps({**json.loads(run_file.read_text()), "target_state": {}}))
+    if top_state is not None:
+        (rdir / "state.json").write_text(json.dumps(top_state))
+    fdir, vdir = rdir / "find/01", rdir / "verify/01"
+    for directory, state in ((fdir, {"variant": "audit"}), (vdir, {"source": "find/01/candidates.jsonl"})):
+        directory.mkdir(parents=True)
+        (directory / "state.json").write_text(json.dumps(state))
+    write_jsonl(vdir / "verified.jsonl", [{"id": "F1", "file": "pkg/a.go", "line": 34,
+                                           "arm": "finder", "concern": "correctness", "title": "Bug",
+                                           "upheld": True, "incomplete": False}])
+    analysis.grade(home, SimpleNamespace(run=rdir.name, verify="01"))
+    record, = analysis.sheet_records(rdir)
+    assert record["issue"] == "pkg/a.go:1" and record["findings"][0]["verdict"] == "upheld"

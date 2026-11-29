@@ -664,6 +664,7 @@ def write_report(rdir: Path, out: Path) -> Path:
     if not isinstance(run, dict):
         raise Fail(f"{rdir / 'run.json'}: expected an object")
 
+    analysis.require_complete_lite(rdir)
     vdir = latest_attempt(rdir / "verify", "verify")
     state_path = vdir / "state.json"
     vstate = load_json(state_path, "verify state") if state_path.exists() else {}

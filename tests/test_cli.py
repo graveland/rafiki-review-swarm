@@ -159,13 +159,17 @@ def test_pr_dispose_records_a_disposition_in_the_runs_grading_sheet(tmp_path, ca
     assert "20260101-000000: pkg/a.go:0 agree (the fix lands)" in capsys.readouterr().out
 
 
-def test_pr_dispose_updates_the_record_and_keeps_its_calibration_grade(tmp_path):
-    home, rdir = make_run(tmp_path, estimate(), status="done")
+@pytest.mark.parametrize("status", ["done", "lite-failed"])
+def test_pr_dispose_updates_the_record_and_keeps_its_calibration_grade(tmp_path, status):
+    home, rdir = make_run(tmp_path, estimate(), status=status)
+    state_before = (rdir / "state.json").read_bytes()
     (rdir / "grades.jsonl").write_text(json.dumps({"issue": "pkg/a.go:0", "grade": "real"}) + "\n")
     cli.pr_dispose(home, SimpleNamespace(run="20260101-000000", issue_id="pkg/a.go:0",
                                         disposition="disagree", note=None))
     assert [json.loads(l) for l in (rdir / "grades.jsonl").read_text().splitlines()] == [
         {"issue": "pkg/a.go:0", "grade": "real", "disposition": "disagree"}]
+    assert (rdir / "state.json").read_bytes() == state_before
+    assert not (rdir / "grades.md").exists()
 
 
 def test_swarm_main_parses_and_runs_pr_dispose_as_a_verb(tmp_path):
@@ -217,17 +221,49 @@ def test_launch_rejects_invalid_lite_policy_before_contacting_daemon(tmp_path, m
         cli.launch(target, home, args)
 
 
-@pytest.mark.parametrize(("status", "marker"), [("gathering", "lite.lock"), ("lite-running", None)])
-def test_pr_abort_refuses_each_lite_live_marker(tmp_path, capsys, status, marker):
+@pytest.mark.parametrize(("status", "stage", "marker"), [
+    ("gathering", "lite", "lite.lock"), ("lite-running", "lite", "lite.lock"),
+    ("gathering", "gather", ".gather.lock"), ("reviewing", "review", "review.lock"),
+    ("verifying", "verify", "verify.lock"),
+])
+def test_pr_abort_refuses_live_locks(tmp_path, capsys, status, stage, marker):
     home, rdir = make_run(tmp_path, estimate(), status=status)
     before = (rdir / "state.json").read_bytes()
-    if marker:
-        (rdir / marker).write_text('{"pid": 42}')
+    lock = rdir / marker
+    lock.write_text('{"pid": 42}')
     assert cli.swarm_main(["--home", str(home.path), "--data", str(home.data), "pr", "abort", rdir.name]) == 1
     text = capsys.readouterr().err
-    assert "a lite is live" in text and (marker or status) in text
+    assert f"a {stage} is live ({marker}: pid 42" in text
+    assert "Only remove a stale lock after verifying its owner process is dead" in text
     assert (rdir / "state.json").read_bytes() == before
-    assert (rdir / pr_lite.CLAIM).exists() == bool(marker)
+    assert lock.read_text() == '{"pid": 42}'
+
+
+def test_pr_abort_recovers_lockless_lite_status_without_enabling_metrics(tmp_path, capsys):
+    home, rdir = make_run(tmp_path, estimate(), status="lite-running")
+    assert cli.swarm_main(["--home", str(home.path), "--data", str(home.data), "pr", "abort", rdir.name]) == 0
+    assert "aborted (was lite-running)" in capsys.readouterr().out
+    assert pr_state.load_state(rdir)["status"] == "aborted"
+    assert not (rdir / pr_lite.CLAIM).exists()
+    with pytest.raises(Fail, match="status is 'aborted'.*lite is incomplete"):
+        cli.analysis.compare_pr(home, [rdir.name])
+
+
+def test_pr_abort_loses_race_without_releasing_lites_claim(tmp_path, monkeypatch):
+    home, rdir = make_run(tmp_path, estimate(), status="gathering")
+    _, run = home.load_run(rdir.name)
+    acquire = pr_lite.acquire_lite
+
+    def race(directory, doc, *, stage="lite"):
+        if stage == "abort":
+            pr_lite.claim_lite(rdir, run)
+        return acquire(directory, doc, stage=stage)
+
+    monkeypatch.setattr(pr_lite, "acquire_lite", race)
+    with pytest.raises(Fail, match=r"lite\.lock"):
+        cli.pr_abort(home, SimpleNamespace(run=rdir.name))
+    assert pr_state.load_state(rdir)["status"] == "lite-running"
+    assert json.loads((rdir / pr_lite.CLAIM).read_text())["stage"] == "lite"
 
 
 def test_pr_abort_holds_lite_claim_until_status_is_saved(tmp_path, monkeypatch):

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from review_swarm import analysis
+from review_swarm import analysis, pr_report
 from review_swarm.common import Fail
 from review_swarm.runs import Home
 
@@ -410,6 +410,41 @@ def write_claim_attempt(vdir, blocks, *, review="01", seats=None, config=None):
                                                 "claims": claims, "notes": []}))
     write_jsonl(vdir / "verdicts.jsonl", verdicts)
     return raw
+
+
+@pytest.mark.parametrize(("status", "artifact"), [
+    ("lite-running", "no-attempt"),
+    ("lite-running", "bad-state"),
+    ("lite-failed", "state-only"),
+    ("aborted", "state-only"),
+    ("lite-failed", "complete"),
+    ("aborted", "complete"),
+])
+def test_incomplete_lite_is_refused_before_metrics_or_artifact_errors(tmp_path, status, artifact):
+    home = make_home(tmp_path)
+    rdir = make_run(home, "20260101-000001", grades=[{"issue": "verify/01/C01", "disposition": "disagree"}])
+    vdir = rdir / "verify/01"
+    (rdir / "state.json").write_text(json.dumps({"status": status}))
+    if artifact != "no-attempt":
+        write_claim_attempt(vdir, [])
+        if artifact != "complete":
+            (vdir / "merge.json").unlink()
+            (vdir / "verdicts.jsonl").unlink()
+        if artifact == "bad-state":
+            (vdir / "state.json").write_text("{")
+    out = tmp_path / "report.md"
+    # Neither successful metrics nor a lower-level parse error can mask the
+    # lifecycle refusal. Existing annotations and partial artifacts stay intact.
+    before = {p: p.read_bytes() for p in rdir.rglob("*") if p.is_file()}
+    message = f"status is {status!r}.*lite is incomplete"
+    with pytest.raises(Fail, match=message):
+        one_row(home, rdir.name)
+    with pytest.raises(Fail, match=message):
+        pr_report.write_report(rdir, out)
+    with pytest.raises(Fail, match=message):
+        analysis.grade(home, SimpleNamespace(run=rdir.name, verify="01"))
+    assert not out.exists()
+    assert {p: p.read_bytes() for p in rdir.rglob("*") if p.is_file()} == before
 
 
 def test_claim_metrics_use_exact_members_and_separate_classification(tmp_path):
