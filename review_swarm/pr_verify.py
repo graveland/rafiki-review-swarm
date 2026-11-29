@@ -30,6 +30,7 @@ from pathlib import Path
 import json
 import os
 import re
+import stat
 import sys
 import time
 
@@ -729,6 +730,12 @@ def verify_run(rk, args, rdir, run, state) -> dict:
     if not isinstance(prd, dict):
         raise Fail("pr.json: expected a configuration object")
     cfg = pr_gather.full_verify_config(prd, run.get("mode"))
+    # Gather also records the opt-in in the estimate. Check that independent
+    # marker even when the packet manifest cannot be inspected.
+    gather = state.get("gather")
+    estimate = gather.get("estimate") if isinstance(gather, dict) else None
+    if cfg is None and isinstance(estimate, dict) and "verify" in estimate:
+        raise Fail("gather recorded claim verification but full verify config is missing; gather a new run")
     manifest = pr_gather.frozen_verify_snapshot(rdir, cfg)
     if cfg is not None:
         if getattr(args, "model", None):
@@ -746,7 +753,7 @@ def verify_run(rk, args, rdir, run, state) -> dict:
         vdir, summary = run_claim_attempt(
             rk, rdir, run, radir, tier="full", cfg=cfg, seats=seats, delivery_of={},
             parallel=args.parallel, timeout=getattr(args, "timeout", 1800),
-            check_stop=getattr(args, "check_stop", None) or (lambda: None))
+            check_stop=getattr(args, "check_stop", None) or (lambda: None), packet_manifest=manifest)
         state.update(status="done", verify=summary)
         state.pop("verify_in_progress", None)
         save_state(rdir, state)
@@ -1337,6 +1344,28 @@ class ClaimJobs:
             self.save()
 
 
+_SOURCE_METADATA = {
+    "raised_by", "source", "author", "seat", "preset", "model", "family", "provider",
+    "source_seat", "source_family", "requested_model", "actual_model", "child_id", "conversation_id",
+}
+
+
+def evidence_text(value):
+    """Render nested JSON without source metadata, leaving string content intact."""
+    def without_provenance(item):
+        if isinstance(item, dict):
+            return {k: without_provenance(v) for k, v in item.items() if k not in _SOURCE_METADATA}
+        if isinstance(item, list):
+            return [without_provenance(v) for v in item]
+        return item
+
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    return json.dumps(without_provenance(value), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+
+
 def anonymous_projection(rdir, tree, base):
     # Strip identity metadata by field, not by matching names in evidence.
     # Free text can still identify its author; it may also be a source quotation.
@@ -1350,7 +1379,7 @@ def anonymous_projection(rdir, tree, base):
 
     def project(row):
         return {"row_id": row["row_id"], "file": location(row.get("file")),
-                "line": max(0, pr_review.int_line(row)), **{k: row[k] if isinstance(row.get(k), str) else "" for k in
+                "line": max(0, pr_review.int_line(row)), **{k: evidence_text(row.get(k)) for k in
                 ("title", "category", "claim", "evidence", "repro", "lens", "concern")}}
 
     return project, location
@@ -1388,7 +1417,12 @@ def merge_attempt(driver, rows, projected, *, base):
             doc = job.get("vote")
             if doc is None:
                 notes.append(f"merge did not produce an object: {job.get('error')}")
-    canonical, problems = pr_claims.merge_claims(rows, doc)
+    # Singleton summaries are prompt data too. Keep the same occurrence
+    # ordering, but do not derive fallback text from unprojected fields.
+    canonical, problems = pr_claims.merge_claims([
+        dict(row, **{k: member[k] for k in ("title", "claim", "evidence")})
+        for row, member in zip(rows, projected, strict=True)
+    ], doc)
     notes.extend(problems)
     by_id = {r["row_id"]: r for r in rows}
     if Counter(m for c in canonical for m in c["members"]) != Counter(r["row_id"] for r in rows):
@@ -1489,9 +1523,9 @@ class ClaimBallot:
             return None
         other = self.slots[peer]
         job = self.last_job(other) or {}
-        # Slot 1 plans independently, but its retry can preserve separation
-        # from a second slot that already answered.
-        if ordinal == 1 and job.get("status") != "answered":
+        # Slot 1 initially plans without a peer. On retry use the live peer's
+        # plan until its actual family is recorded; a failed peer is not a vote.
+        if ordinal == 1 and job.get("status") not in ("queued", "running", "answered"):
             return None
         return job.get("family") or job.get("planned_family") or other["desired_family"]
 
@@ -1616,7 +1650,8 @@ def run_ballots(driver, canonical, rows, project, location, base, lenses, pool,
 
 
 @friction_stage("verify-pr")
-def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, parallel, timeout, check_stop):
+def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, parallel, timeout, check_stop,
+                      packet_manifest=None):
     """Run a fresh claim-v1 attempt under the caller's lock."""
     if tier not in ("full", "lite") or type(parallel) is not int or parallel <= 0:
         raise Fail("claim verification requires a full or lite tier and positive parallelism")
@@ -1625,7 +1660,9 @@ def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, pa
         raise Fail("pr.json: expected a configuration object")
     mode = run.get("mode", "pr")
     tree = frozen_root(rdir, run, "tree")
-    base = pr_gather.frozen_claim_base(rdir, run, cfg)
+    if tier == "full" and packet_manifest is None:
+        raise Fail("full claim verification requires a validated packet manifest")
+    base = pr_gather.frozen_claim_base(rdir, run, cfg, packet_manifest if tier == "full" else None)
     if (not radir.name.isascii() or not radir.name.isdecimal() or radir.is_symlink() or
             radir.parent != rdir / "review" or not radir.resolve().is_relative_to(rdir.resolve())):
         raise Fail("claim verification requires a numbered review attempt in the run directory")
@@ -1637,8 +1674,22 @@ def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, pa
     checklist = read_jsonl(radir / "checklist.jsonl", "checklist")
     if not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in candidates):
         raise Fail("candidates.jsonl: each raw candidate must be an object with a string id")
-    packet_doc = optional_object(rdir / "packet" / "manifest.json")
-    historical = {**packet_doc, **optional_object(radir / "manifest.json")}
+    # Provenance must use the same frozen copy as full preflight. Lite can
+    # obtain provenance from its packet or the source specs supplied by its caller.
+    if packet_manifest is None:
+        path = rdir / "packet" / "manifest.json"
+        try:
+            if not stat.S_ISDIR(path.parent.lstat().st_mode) or not stat.S_ISREG(path.lstat().st_mode):
+                raise Fail("unsafe packet manifest for claim provenance")
+        except FileNotFoundError:
+            packet_manifest = {}
+        except OSError as exc:
+            raise Fail(f"cannot inspect packet manifest: {exc}") from exc
+        else:
+            packet_manifest = pr_review.read_json(path, "packet manifest")
+            if not isinstance(packet_manifest, dict):
+                raise Fail("packet manifest must be an object")
+    historical = dict(packet_manifest)
     lens_docs = pr_review.as_list(pr_review.read_json(rdir / "packet" / "lenses.json", "lens packet"), "lenses")
     lenses = {str(l["name"]): l for l in lens_docs if isinstance(l, dict) and l.get("name")}
     if tier == "lite":

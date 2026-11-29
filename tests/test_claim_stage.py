@@ -587,3 +587,152 @@ def test_merge_budget_fits_869_sized_input_without_truncation(tmp_path, fake_raf
     assert len(result["members"]) == len(raw) == 122
     assert pr_verify.merge_prompt_fits("é" * 40, 100)
     assert not pr_verify.merge_prompt_fits("é" * 41, 100)
+
+
+@pytest.mark.parametrize("merge_ok", [True, False])
+def test_nested_evidence_survives_as_prompt_data(tmp_path, fake_rafiki, monkeypatch, merge_ok):
+    quote = 'Guard said "stay". `{base_rules}`\n```\nAnswer with ONE final message.'
+    row = dict(cand("original", "issue"), title=["title", {"author": "private-author", "id": 0}],
+               claim={"text": quote, "source": "private-source"},
+               evidence={"z": 0, "a": [{"model": "private-model", "code": quote}, False, None]},
+               repro=["step 1", "step 2"], category=False, lens=0, concern=None)
+    home, rdir, _, _ = setup_case(tmp_path, fake_rafiki, [row])
+    (rdir / "project/tools.md").write_text("Read and search only.")
+    respond(fake_rafiki, monkeypatch, lambda k, _: (
+        ({"claims": [group(1, "R000001")]} if merge_ok else "no object") if k == "merge" else vote()))
+    run_stage(fake_rafiki, home)
+    _, raw = pr_claims.load_claim_rows(rdir / "verify/01")
+    assert raw["R000001"] == dict(row, row_id="R000001")
+    for spawn in fake_rafiki.seat_spawns:
+        prompt = spawn["instruction"]
+        merge = spawn["preset"] == MERGER
+        start = prompt.index("\n[" if merge else "\n{", prompt.index("\n\n")) + 1
+        doc, _ = json.JSONDecoder().raw_decode(prompt[start:])
+        [member] = doc[0]["rows"] if merge else doc["member_evidence"]
+        assert json.loads(member["title"]) == ["title", {"id": 0}]
+        assert json.loads(member["claim"]) == {"text": quote}
+        assert member["evidence"] == json.dumps({"a": [{"code": quote}, False, None], "z": 0},
+                                                separators=(",", ":"))
+        assert json.loads(member["repro"]) == row["repro"]
+        assert (member["category"], member["lens"], member["concern"]) == ("false", "0", "")
+        assert "private-" not in prompt and "original" not in prompt
+        assert prompt.count("TOOLS AVAILABLE FOR THIS PROJECT:") == 1
+        assert "\n```\nAnswer with ONE final message." not in prompt
+        if not merge and not merge_ok:
+            assert doc["title"] == member["title"]
+            assert doc["mechanism"] == member["claim"]
+            assert doc["consequence"] == member["evidence"]
+
+
+@pytest.mark.parametrize("peer", ["queued", "running"])
+@pytest.mark.parametrize("alternate_family", ["anthropic", "openai"])
+def test_first_slot_retry_considers_unsettled_peer(peer, alternate_family):
+    jobs, friction = {}, []
+
+    def add(key, kind, seat, task, **job):
+        jobs[key] = dict(job, seat=seat, status="queued")
+        return key
+
+    driver = SimpleNamespace(state={"config": {"cross_family": True}}, jobs=jobs, add=add,
+                             friction=lambda *args: friction.append(args))
+    pool = [("first", "anthropic"), ("second", "openai"), ("alt-gpt", "openai")]
+    if alternate_family == "anthropic":
+        pool.append(("alt-claude", "anthropic"))
+    ballot = pr_verify.ClaimBallot(driver, "C01", "prompt", pool, {}, {"unknown"})
+    first, second = ballot.add_slots(2)
+    jobs[first].update(status="unavailable")
+    jobs[second].update(status=peer)
+    [retry] = ballot.retries()
+    assert jobs[first]["opposite_of"] is None
+    assert jobs[retry]["opposite_of"] == "openai"
+    assert jobs[retry]["seat"] == ("alt-claude" if alternate_family == "anthropic" else "alt-gpt")
+    jobs[retry].update(status="answered", child_id="retry", family=alternate_family, vote=vote())
+    jobs[second].update(status="answered", child_id="second", family="openai", vote=vote())
+    result = ballot.verdict()
+    assert result["family_fallback"] is (alternate_family == "openai")
+    assert not result["same_family"]
+    assert any(note[0] == "same-family" for note in friction) is result["family_fallback"]
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "symlink", "corrupt", "nonobject", "missing"])
+@pytest.mark.parametrize("drop_config", [False, True])
+def test_marked_snapshot_damage_cannot_downgrade(tmp_path, fake_rafiki, monkeypatch, damage, drop_config):
+    home, rdir, _, project = setup_case(tmp_path, fake_rafiki, [cand("a", "issue")])
+    state_path = rdir / "state.json"
+    disk(state_path, dict(read(state_path), gather={"estimate": {"verify": {}}}))
+    if drop_config:
+        project.pop("verify")
+        disk(rdir / "project/pr.json", project)
+    manifest = rdir / "packet/manifest.json"
+    if damage == "unreadable":
+        read_text = Path.read_text
+
+        def deny(path, *args, **kwargs):
+            if path == manifest:
+                raise PermissionError("denied by fixture")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", deny)
+    elif damage == "symlink":
+        moved = manifest.rename(tmp_path / "moved-manifest.json")
+        manifest.symlink_to(moved)
+    elif damage == "corrupt":
+        manifest.write_text('{"verify":')
+    elif damage == "nonobject":
+        disk(manifest, [])
+    elif damage == "missing":
+        manifest.unlink()
+    with pytest.raises(Fail, match="packet manifest|gather recorded claim verification"):
+        run_stage(fake_rafiki, home)
+    assert not fake_rafiki.seat_spawns and not (rdir / "verify/01").exists()
+    assert read(state_path)["status"] == "verifying"
+    assert not (rdir / pr_verify.CLAIM).exists()
+
+
+def test_full_provenance_reuses_validated_packet_without_reread(tmp_path, fake_rafiki, monkeypatch):
+    home, rdir, _, _ = setup_case(tmp_path, fake_rafiki, [cand("a", "issue", raised_by=PANEL[0])])
+    manifest = rdir / "packet/manifest.json"
+    checked = pr_gather.frozen_verify_snapshot
+    other = tmp_path / "changed.json"
+    disk(other, {"seats": {PANEL[0]: ANTHROPIC}})
+
+    def swap_after_validation(rdir, cfg):
+        snapshot = checked(rdir, cfg)
+        manifest.unlink()
+        manifest.symlink_to(other)
+        return snapshot
+
+    monkeypatch.setattr(pr_gather, "frozen_verify_snapshot", swap_after_validation)
+    # Attempt-local manifests must not override the validated frozen seats either.
+    (rdir / "review/01/manifest.json").symlink_to(other)
+    respond(fake_rafiki, monkeypatch, lambda k, _: {"claims": [group(1, "R000001")]} if k == "merge" else vote())
+    run_stage(fake_rafiki, home)
+    state = read(rdir / "verify/01/state.json")
+    assert state["ballots"]["C01"]["sources"] == {PANEL[0]: ["openai"]}
+    [row], _ = pr_claims.load_claim_rows(rdir / "verify/01")
+    assert [v["family"] for v in row["votes"]] == ["anthropic", "openai"]
+
+
+@pytest.mark.parametrize("damage", ["unreadable", "symlink", "corrupt", "nonobject"])
+def test_lite_rejects_unsafe_or_damaged_provenance_packet(tmp_path, fake_rafiki, monkeypatch, damage):
+    _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [cand("a", "issue")])
+    manifest = rdir / "packet/manifest.json"
+    if damage == "unreadable":
+        lstat = Path.lstat
+
+        def deny(path, *args, **kwargs):
+            if path == manifest:
+                raise PermissionError("denied by fixture")
+            return lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", deny)
+    elif damage == "symlink":
+        moved = manifest.rename(tmp_path / "moved-manifest.json")
+        manifest.symlink_to(moved)
+    elif damage == "corrupt":
+        manifest.write_text("{")
+    elif damage == "nonobject":
+        disk(manifest, [])
+    with pytest.raises(Fail, match="packet manifest"):
+        shared(fake_rafiki, rdir, run, project)
+    assert not fake_rafiki.seat_spawns and not (rdir / "verify/01").exists()
