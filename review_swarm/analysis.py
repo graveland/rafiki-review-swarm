@@ -776,13 +776,10 @@ def propose_alignment(verdicts, raw, gold):
     return by_slug, out
 
 
-def resolve_alignment(proposal, record, expected_by_slug):
+def resolve_alignment(proposal, record, expected_by_slug, positives, human_rejection):
     """Resolve strong evidence only. A human bug must name current-revision gold."""
     exact = proposal["exact"]
     human = record.get("bug")
-    if record.get("grade") in ("nit", "wrong"):
-        return {**proposal, "bug": None, "reviewed_bug": human, "ambiguous": False,
-                "rejected": True, "alignment_issue": "alignment rejected by human grade"}
     slug = proposal["bug"]
     issue = None
     if human is not None and human != "":
@@ -798,8 +795,21 @@ def resolve_alignment(proposal, record, expected_by_slug):
         issue = "conflicting exact member identities"
     if slug and len(expected_by_slug[slug]) > 1:
         issue = issue or "conflicting expected verdicts for this bug"
+    strong = set(exact)
+    if slug:
+        strong.add(slug)
+    # Reject positive alignments only. Keep negative observations (including
+    # false introductions) and conflicts that cannot be resolved to a positive.
+    rejected = bool(human_rejection and ((not issue and slug in positives) or (strong and strong <= positives)))
+    if rejected:
+        issue = f"alignment rejected by human {human_rejection}"
+    # Exact member hits can veto precision even if they do not resolve the
+    # claim to a single case. Nearby suggestions and invalid manual links cannot.
+    nonpositive_gold = any(expected not in (None, "", "introduced")
+                           for candidate in strong for expected in expected_by_slug[candidate])
     return {**proposal, "bug": None if issue else slug,
-            "reviewed_bug": human, "ambiguous": issue is not None, "rejected": False, "alignment_issue": issue}
+            "reviewed_bug": human, "ambiguous": bool(issue) and not rejected,
+            "rejected": rejected, "alignment_issue": issue}, nonpositive_gold
 
 
 def claim_comparison(attempt, verdicts, raw, gold, records):
@@ -818,22 +828,27 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
         # from changed gold. The reviewer must explicitly confirm the fields.
         if seeded_claim_record(record):
             record = {}
-        proposal = proposals[cid] = resolve_alignment(proposals[cid], record, expected_by_slug)
+        human_grade = record.get("grade")
+        human_rejection = None
+        if human_grade in ("nit", "wrong"):
+            human_rejection = "grade"
+        elif record.get("expected_verdict") not in (None, "", "introduced"):
+            human_rejection = "expected verdict"
+        proposal, nonpositive_gold = resolve_alignment(
+            proposals[cid], record, expected_by_slug, positives, human_rejection)
+        proposals[cid] = proposal
         slug = proposal["bug"]
         if slug:
             matched.add(slug)
         if actual != "introduced":
             continue
-        human_grade = record.get("grade")
-        human_negative = (human_grade in ("nit", "wrong")
-                          or record.get("expected_verdict") not in (None, "", "introduced"))
-        has_grade_or_match = bool(slug or human_negative or human_grade in REAL_GRADES)
+        has_grade_or_match = bool(slug or human_rejection or human_grade in REAL_GRADES)
         evidence += has_grade_or_match
         precision_measured |= has_grade_or_match
-        if human_negative:
+        if human_rejection or nonpositive_gold:
             continue
         # Precision grades the claim. Only a resolved positive identity can
-        # earn detection credit, and aligned negative gold still vetoes credit.
+        # earn detection credit.
         if slug in positives or (slug is None and human_grade in REAL_GRADES):
             numerator += 1
             if slug:
@@ -889,8 +904,11 @@ def grade_claims(home, rdir, run, attempts):
     lines = [f"# Grading sheet: run {run['run_id']}, verify {','.join(attempts)}", "",
              'Grade each claim once: set "grade" to real | nit | wrong | mixed in grades.jsonl.',
              'Dispositions are for triage only; "disagree" does not set a grade or change metrics.',
-             'A human "wrong" or "nit" rejects the alignment. "Real" or "mixed" can count for precision '
-             'without an alignment, but never turns aligned negative gold into an introduced bug.',
+             'A human "wrong" or "nit", or an explicit non-introduced "expected_verdict" on a claim, '
+             'denies introduction credit and rejects only introduced-positive gold alignments. '
+             'Negative and pre-existing matches still record the verifier\'s actual verdict.',
+             '"Real" or "mixed" can count for precision without an alignment, but an exact or reviewed '
+             'negative gold hit blocks that credit even in an overmerge. Nearby suggestions do not count as hits.',
              "Gold fields and alignment suggestions are proposals, not editable human judgments.",
              'For a reviewed alignment, check the member mechanism and consequence and set "bug" to the canonical slug.',
              'For a record still marked "gold:" in "graded_by", replace that marker with your name to confirm the '

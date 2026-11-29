@@ -643,7 +643,7 @@ def test_a_reviewed_negative_bug_never_credits_an_introduction(tmp_path, conflic
     row = one_row(home, run_id)
     assert row["recall"] is None and row["gold_detected"] == []
     if conflicting:
-        assert row["precision"] == 1 and row["classification_accuracy"] is None
+        assert row["precision"] == 0 and row["classification_accuracy"] is None
         assert row["gold_matched"] == []
         assert all(c["status"] == "ambiguous" for c in row["classification"])
     else:
@@ -651,10 +651,11 @@ def test_a_reviewed_negative_bug_never_credits_an_introduction(tmp_path, conflic
         assert row["classification"][0]["observed"] == ["introduced"]
 
 
-@pytest.mark.parametrize("bad_grade", ["wrong", "nit"])
+@pytest.mark.parametrize("review", [{"grade": "wrong"}, {"grade": "nit"},
+                                    {"grade": "real", "expected_verdict": "not-real"}])
 @pytest.mark.parametrize("actual", ["introduced", "not-real"])
-def test_human_negative_rejects_exact_alignment_then_review_measures_miss(tmp_path, bad_grade, actual):
-    gold = [dict(gold_entry("known", titles=("Exact",)), case="A", expected_verdict=actual)]
+def test_human_negative_rejects_positive_alignment_then_review_measures_miss(tmp_path, review, actual):
+    gold = [dict(gold_entry("known", titles=("Exact",)), case="A", expected_verdict="introduced")]
     home = make_home(tmp_path, gold)
     run_id = "20260101-000001"
     rdir = make_run(home, run_id)
@@ -670,11 +671,11 @@ def test_human_negative_rejects_exact_alignment_then_review_measures_miss(tmp_pa
     assert claim["gold_grade"] == "real" and claim["gold_bug"] == "known"
     analysis.set_disposition(rdir, key, "disagree")
     row = one_row(home, run_id)
-    assert row["classification_accuracy"] == 1 and row["gold_matched"] == ["known"]
+    assert row["classification_accuracy"] == (actual == "introduced") and row["gold_matched"] == ["known"]
     assert row["precision"] == (1 if actual == "introduced" else None)
 
     records = analysis.sheet_records(rdir)
-    next(g for g in records if g["issue"] == key).update(grade=bad_grade, bug="known")
+    next(g for g in records if g["issue"] == key).update(review, bug="known")
     write_jsonl(sheet, records)
     row = one_row(home, run_id)
     assert row["precision"] == (0 if actual == "introduced" else None)
@@ -688,10 +689,37 @@ def test_human_negative_rejects_exact_alignment_then_review_measures_miss(tmp_pa
     write_jsonl(sheet, records)
     analysis.grade(home, args)
     row = one_row(home, run_id)
-    assert row["recall"] == (0 if actual == "introduced" else None)
+    assert row["recall"] == 0
     assert row["classification_accuracy"] == 0 and row["classification"][0]["status"] == "missing"
     saved = next(g for g in analysis.sheet_records(rdir) if g["issue"] == key)
-    assert saved["grade"] == bad_grade and saved["disposition"] == "disagree"
+    assert all(saved[k] == v for k, v in review.items()) and saved["disposition"] == "disagree"
+
+
+@pytest.mark.parametrize("expected, review", [
+    ("not-real", {"grade": "wrong"}),
+    ("pre-existing", {"grade": "nit"}),
+    ("not-real", {"grade": "real", "expected_verdict": "not-real"}),
+])
+@pytest.mark.parametrize("false_introduction", [False, True])
+def test_human_negative_preserves_negative_gold_classification(tmp_path, expected, review, false_introduction):
+    gold = [dict(gold_entry("negative", titles=("Negative",)), case="N", expected_verdict=expected),
+            dict(gold_entry("positive", titles=("Positive",)), case="P")]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id, grades=[{"issue": "verify/01/C01", **review}])
+    actual = "introduced" if false_introduction else expected
+    write_claim_attempt(rdir / "verify/01", [
+        (actual, "S2" if actual == "introduced" else "none", [member("pkg/a.go", 100, "confirmed", "Negative")]),
+        ("introduced", "S2", [member("pkg/a.go", 101, "confirmed", "Positive")]),
+    ])
+    row = one_row(home, run_id)
+    assert row["classification_accuracy"] == row["precision"] == (0.5 if false_introduction else 1)
+    assert row["recall"] == 1 and row["gold_detected"] == ["positive"]
+    assert row["gold_matched"] == ["negative", "positive"]
+    assert row["classification_cases_measured"] == 2
+    case = row["classification"][0]
+    assert case["status"] == "matched" and case["observed_by_claim"] == {"C01": actual}
+    assert not row["alignment_suggestions"]["C01"]["rejected"]
 
 
 def test_legacy_claim_seed_does_not_infer_human_grade_from_changed_gold(tmp_path):
@@ -793,8 +821,10 @@ def test_reviewed_bug_resolves_shared_exact_identity_but_not_a_distinct_member(t
 
 
 @pytest.mark.parametrize("has_clean_claim", [False, True])
-def test_graded_overmerge_gets_precision_without_mapping(tmp_path, has_clean_claim):
+@pytest.mark.parametrize("beta_verdict", ["introduced", "not-real", "pre-existing"])
+def test_graded_overmerge_precision_depends_on_member_gold(tmp_path, has_clean_claim, beta_verdict):
     gold = [gold_entry(slug, titles=(slug,)) for slug in ("alpha", "beta", "clean")]
+    gold[1]["expected_verdict"] = beta_verdict
     home = make_home(tmp_path, gold)
     run_id = "20260101-000001"
     rdir = make_run(home, run_id)
@@ -811,13 +841,16 @@ def test_graded_overmerge_gets_precision_without_mapping(tmp_path, has_clean_cla
         claim["grade"] = grade
         write_jsonl(sheet, records)
         row = one_row(home, run_id)
-        assert row["precision"] == (1 if grade != "wrong" else 0.5 if has_clean_claim else 0)
-        assert row["precision_numerator"] == (grade != "wrong") + has_clean_claim
+        earns_precision = grade != "wrong" and beta_verdict == "introduced"
+        assert row["precision"] == (1 if earns_precision else 0.5 if has_clean_claim else 0)
+        assert row["precision_numerator"] == earns_precision + has_clean_claim
         assert row["precision_denominator"] == row["introduced_with_grade_or_exact_gold"] == 1 + has_clean_claim
         assert row["recall"] is row["classification_accuracy"] is None
         assert row["gold_matched"] == row["gold_detected"] == (["clean"] if has_clean_claim else [])
         proposal = row["alignment_suggestions"]["C01"]
-        assert proposal["bug"] is None and proposal["ambiguous"] == (grade != "wrong")
+        rejected = grade == "wrong" and beta_verdict == "introduced"
+        assert proposal["bug"] is None and proposal["ambiguous"] == (not rejected)
+        assert proposal["rejected"] == rejected
 
 
 @pytest.mark.parametrize("value", ["Missing", "absent", True, None, 0])
