@@ -25,8 +25,8 @@ Choose exactly one verdict:
 
 When comparison is disabled, never use `introduced` or `pre-existing`; use `not-real` for a demonstrated refutation, otherwise `unproven`. Leave `base` empty when no base comparison was made. For all verdicts `claim` must contain the supplied claim ID, and `checked` must list actual evidence inspected (use an empty list only if nothing could be inspected, and explain that in `refutation`). Leave `refutation` empty for `introduced` and `pre-existing`. For `not-real` and `unproven`, `trigger` and `base` may be empty if there is no verified evidence for those fields.
 
-Return only one fenced JSON object with these keys. This example uses `not-real`; use the supplied claim ID and your own verdict, severity and evidence:
+Return only one fenced JSON object with these keys. The example is illustrative only: it shows `unproven` when no evidence could be inspected. Do not copy its placeholder ID or its explanation. Set `claim` to the exact ID supplied in the Claim section, and choose the verdict, severity and evidence based on your own inspection.
 
 ```json
-{"claim": "C01", "verdict": "not-real", "severity": "none", "trigger": "", "base": "", "refutation": "tree/example.py:7: `if not items: return []` exits before sorting an empty input.", "checked": ["tree/example.py:7"]}
+{"claim": "EXAMPLE-ID", "verdict": "unproven", "severity": "none", "trigger": "", "base": "", "refutation": "The claim could not be verified because no source evidence was available to inspect.", "checked": []}
 ```

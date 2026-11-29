@@ -4,6 +4,7 @@ kind's engine cannot honour (rafiki pkg/presets Validate), even an empty list.
 The stage tests run on fakes that accept anything, so this is the only check
 that a seat file will survive `presets sync`."""
 
+import json
 import re
 
 import pytest
@@ -54,7 +55,7 @@ def test_claim_seat_is_read_only(filename, name, model, prompt):
 @pytest.mark.parametrize("prompt,fields,keys", [
     ("task-pr-claim-merge.md", {"buckets": '[{"file": "example.py", "rows": []}]'}, {"claims"}),
     ("task-pr-claim-verifier.md", {
-        "claim": '{"id": "C01"}',
+        "claim": '{"id": "C99"}',
         "base_rules": "Comparison enabled.",
         "severity_rubric": "Severity rules go here.",
         "quality_rules": "Quality rules go here.",
@@ -71,4 +72,14 @@ def test_claim_task_renders_exact_template_variables(prompt, fields, keys):
     example = last_json_block(rendered)
     assert example.keys() == keys
     if prompt == "task-pr-claim-verifier.md":
-        assert validate_vote("C01", example, compare_base=True) == example
+        claim_id = json.loads(fields["claim"])["id"]
+        assert example["claim"] not in {"C01", claim_id}
+        assert example["verdict"] == "unproven"
+        assert example["severity"] == "none"
+        assert example["trigger"] == example["base"] == ""
+        assert example["checked"] == []
+        assert example["refutation"].strip()
+        with pytest.raises(ValueError, match="claim must match"):
+            validate_vote(claim_id, example, compare_base=True)
+        same_id_example = {**example, "claim": claim_id}
+        assert validate_vote(claim_id, same_id_example, compare_base=True) == same_id_example
