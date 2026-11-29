@@ -13,6 +13,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from rafiki import ConnectError
 
 from review_swarm import analysis, cli, pr_claims, pr_gather, pr_lite, pr_report, pr_runs, pr_state, pr_verify
 from review_swarm.common import Fail
@@ -71,10 +72,10 @@ class LiteFake(FakeRafiki):
         self.events.append(("seat", name, cid))
         return cid, sid, delivery
 
-    def spawn_fork(self, name, **kw):
+    def spawn_fork(self, name, *, lookup_session=True, **kw):
         cid, sid = super().spawn_fork(name, **kw)
         self.events.append(("fork", name, cid, kw["source"]))
-        return cid, sid
+        return cid, sid if lookup_session else None
 
     def stop(self, child_id, *, report=False):
         super().stop(child_id, report=report)
@@ -765,17 +766,68 @@ def test_lite_requires_a_usable_panel_response(lite, answer):
         assert not (lite.rdir / "verify").exists()
 
 
-def test_lite_attempt_saves_spawn_ids_before_collection(lite, monkeypatch):
+@pytest.mark.parametrize("job", ["gather", "panel-1--whole", "panel-2--warm", "panel-2--general",
+                                  "consolidate"])
+def test_lite_saves_spawn_id_before_a_failing_session_lookup(lite, monkeypatch, job):
     rk = lite.rk
-
-    def no_metrics(_cid):
-        raise RuntimeError("metrics unavailable")
-
-    monkeypatch.setattr(rk, "child_info", no_metrics)
-    with pytest.raises(RuntimeError, match="metrics unavailable"):
-        run_stage(lite, focus=["general"])
     attempt = lite.rdir / "review/01"
-    expected = {s["child_id"]: {"job": s["labels"]["review/cell"], "conversation_id": s["session_id"]}
-                for s in rk.seat_spawns}
-    assert expected and read(attempt / "state.json") == {"stage": "lite", "children": expected}
-    assert not list(attempt.glob("*/child.json"))
+    unavailable = []
+    original_info = rk.child_info
+    original_stop = rk.stop
+
+    def check_spawn(spawn):
+        def wrapped(name, **kwargs):
+            assert kwargs["lookup_session"] is False
+            return spawn(name, **kwargs)
+        return wrapped
+
+    def info(cid):
+        row = original_info(cid)
+        if row["labels"]["review/cell"] == job:
+            assert read(attempt / "state.json")["children"][cid] == {"job": job, "conversation_id": None}
+            unavailable.append(cid)
+            raise ConnectError("unavailable", "session lookup failed")
+        return row
+
+    def stop(cid, *, report=False):
+        original_stop(cid, report=report)
+        if cid in unavailable and job == "gather" and report:
+            raise Fail("stop unavailable")
+
+    monkeypatch.setattr(rk, "spawn_seat", check_spawn(rk.spawn_seat))
+    monkeypatch.setattr(rk, "spawn_fork", check_spawn(rk.spawn_fork))
+    monkeypatch.setattr(rk, "child_info", info)
+    monkeypatch.setattr(rk, "stop", stop)
+    with pytest.raises(ConnectError, match="session lookup failed"):
+        run_stage(lite, focus=["general"])
+
+    [cid] = unavailable
+    children = read(attempt / "state.json")["children"]
+    assert set(children) == set(rk._children) == set(rk.stops)
+    expected = {"job": job, "conversation_id": None}
+    if job == "gather":
+        expected.update(ownership_uncertain=True, stop_error="stop unavailable")
+    assert children[cid] == expected
+    assert pr_state.load_state(lite.rdir)["status"] == "lite-failed"
+    spend = analysis.fresh_child_spend(lite.rdir, {"review": "01"})
+    assert spend["all_child_dollars"] is None
+    assert any(cid in issue for issue in spend["child_cost_issues"])
+
+
+def test_lite_records_stop_failure_on_collection_without_losing_result(lite, monkeypatch):
+    rk = lite.rk
+    original_stop = rk.stop
+
+    def stop(cid, *, report=False):
+        original_stop(cid, report=report)
+        if rk._children[cid]["name"].endswith("panel-1--whole") and report:
+            raise Fail("stop unavailable")
+
+    monkeypatch.setattr(rk, "stop", stop)
+    assert run_stage(lite, focus=["general"])["cells"] == 2
+    [spawn] = [s for s in rk.seat_spawns if s["labels"]["review/cell"] == "panel-1--whole"]
+    cid = spawn["child_id"]
+    assert read(lite.rdir / "review/01/state.json")["children"][cid] == {
+        "job": "panel-1--whole", "conversation_id": spawn["session_id"],
+        "ownership_uncertain": True, "stop_error": "stop unavailable",
+    }

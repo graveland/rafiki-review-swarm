@@ -112,3 +112,24 @@ def test_spawn_seat_can_return_child_before_session_lookup():
     with pytest.raises(Fail, match="look up spawned child child"):
         rk.spawn_seat("fixture", **args)
     assert calls == ["spawn", "spawn", "child"]
+
+
+def test_spawn_fork_can_return_child_before_session_lookup():
+    spawns = []
+    lookups = []
+
+    def spawn(**params):
+        spawns.append(params)
+        return "child"
+
+    def get(cid):
+        lookups.append(cid)
+        return SimpleNamespace(session_id="fork-session")
+
+    rk = Rafiki(SimpleNamespace(spawn=spawn, get=get))
+    args = dict(preset="fixture", source="parent-child", cwd=".", prompt="Review", labels={})
+    assert rk.spawn_fork("fixture", **args, lookup_session=False) == ("child", None)
+    assert lookups == []
+    assert rk.spawn_fork("fixture", **args) == ("child", "fork-session")
+    assert lookups == ["child"]
+    assert all(s["fork_from"] == {"child_id": "parent-child"} for s in spawns)
