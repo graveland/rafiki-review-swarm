@@ -1,7 +1,6 @@
 import json
 import re
 from collections import Counter
-from copy import deepcopy
 
 import pytest
 
@@ -202,7 +201,7 @@ def test_choose_verifier(seats, raisers, used, cross, opposite, expected):
 
 
 def vote(**fields):
-    return {"claim_id": "C01", "verdict": "introduced", "severity": "S1", "trigger": "a.py:7",
+    return {"claim": "C01", "verdict": "introduced", "severity": "S1", "trigger": "a.py:7",
             "base": "base a.py:7", "checked": ["a.py"], "refutation": "", **fields}
 
 
@@ -215,7 +214,7 @@ def test_missing_vote_fields_do_not_uphold(field):
 
 
 @pytest.mark.parametrize("fields,reason", [
-    ({"claim_id": "C02"}, "claim_id"), ({"verdict": "contested"}, "verdict"),
+    ({"claim": "C02", "claim_id": "C01"}, "claim"), ({"verdict": "contested"}, "verdict"),
     ({"verdict": []}, "verdict"), ({"severity": "S9"}, "severity"),
     ({"severity": "none"}, "severity"), ({"trigger": "  "}, "trigger"),
     ({"base": ""}, "base"), ({"refutation": None}, "refutation"),
@@ -228,6 +227,19 @@ def test_invalid_votes_do_not_uphold(fields, reason):
         pc.validate_vote("C01", vote(**fields), compare_base=True)
 
 
+def test_legacy_vote_key_does_not_substitute_for_claim():
+    raw = vote(claim_id="C01")
+    del raw["claim"]
+    with pytest.raises(ValueError, match="claim must match"):
+        pc.validate_vote("C01", raw, compare_base=True)
+
+
+@pytest.mark.parametrize("severity", ["S2", "S3", "none"])
+def test_pre_existing_vote_accepts_non_s1_severity(severity):
+    raw = vote(verdict="pre-existing", severity=severity)
+    assert pc.validate_vote("C01", raw, compare_base=True) == raw
+
+
 @pytest.mark.parametrize("verdict", ["introduced", "pre-existing"])
 def test_no_positive_verdict_without_comparison(verdict):
     with pytest.raises(ValueError, match="compare_base"):
@@ -235,7 +247,7 @@ def test_no_positive_verdict_without_comparison(verdict):
 
 
 def test_vote_validation_accepts_only_evidence_presence_contract():
-    for raw in (vote(), vote(verdict="pre-existing", severity="S2"),
+    for raw in (vote(),
                 vote(verdict="not-real", refutation="not reachable", checked=[], base="", trigger=""),
                 vote(verdict="unproven", checked=[], base="", trigger="")):
         assert pc.validate_vote("C01", raw, compare_base=True) == raw
@@ -277,11 +289,21 @@ def persist(vdir, merge, verdicts):
 
 def disk_fixture(count=3):
     rows = pc.snapshot_rows([row()] * count, [])
-    claims, notes = pc.merge_claims(rows, {"claims": []})
+    claims, notes = pc.merge_claims(rows, {"claims": [group("R000001")] if count else []})
     merge = {"format": "claim-v1", "rows": rows, "claims": claims, "notes": notes}
-    verdicts = [dict(deepcopy(c), format="claim-v1", votes=[], severity="none", raised_severity="S2",
-                     verdict="unproven", sources=["a"], raised_by=["a"], family_overlap=False)
+    # Construct the writer schema independently; merge-only fallback is not persisted here.
+    verdicts = [{"format": "claim-v1", "id": c["id"], "title": c["title"],
+                 "mechanism": c["mechanism"], "consequence": c["consequence"], "file": c["file"],
+                 "line": c["line"], "representative": c["representative"], "members": c["members"].copy(),
+                 "sources": ["a"], "raised_by": ["a"], "raised_severity": "S2", "severity": "none",
+                 "verdict": "unproven", "votes": [], "same_family": False, "family_fallback": False}
                 for c in claims]
+    if verdicts:
+        raw = pc.validate_vote("C01", vote(verdict="pre-existing", severity="S2"), compare_base=True)
+        verdict, severity = pc.aggregate_votes([raw], required=1)
+        verdicts[0].update(verdict=verdict, severity=severity, votes=[
+            dict(raw, seat="verifier", family="anthropic", slot=1, same_family=False),
+        ])
     return merge, verdicts
 
 
@@ -289,7 +311,21 @@ def disk_fixture(count=3):
 def test_disk_reader_accepts_empty_and_returns_numeric_order_with_raw_rows(tmp_path, count):
     merge, verdicts = disk_fixture(count)
     persist(tmp_path, merge, list(reversed(verdicts)))
-    assert pc.load_claim_rows(tmp_path) == (verdicts, {r["row_id"]: r for r in merge["rows"]})
+    loaded, raw = pc.load_claim_rows(tmp_path)
+    if count:
+        assert [v["fallback"] for v in loaded[:2]] == [False, True]
+    assert loaded == [dict(v, fallback=c["fallback"]) for v, c in zip(verdicts, merge["claims"])]
+    assert raw == {r["row_id"]: r for r in merge["rows"]}
+    assert all("fallback" not in json.loads(line)
+               for line in (tmp_path / "verdicts.jsonl").read_text().splitlines())
+
+
+def test_disk_reader_accepts_matching_optional_fallback(tmp_path):
+    merge, verdicts = disk_fixture(2)
+    for verdict, claim in zip(verdicts, merge["claims"]):
+        verdict["fallback"] = claim["fallback"]
+    persist(tmp_path, merge, verdicts)
+    assert pc.load_claim_rows(tmp_path)[0] == verdicts
 
 
 @pytest.mark.parametrize("key,change,reason", [
@@ -304,6 +340,11 @@ def test_disk_reader_accepts_empty_and_returns_numeric_order_with_raw_rows(tmp_p
     ("verdicts", lambda verdicts: verdicts[1].update(members=["R000001"]), "members does not match"),
     ("verdicts", lambda verdicts: verdicts[1].update(representative="R000001"), "representative does not match"),
     ("verdicts", lambda verdicts: verdicts[1].update(line=True), "line does not match"),
+    ("verdicts", lambda verdicts: verdicts[1].update(fallback=False), "fallback does not match"),
+    ("verdicts", lambda verdicts: verdicts[1].update(fallback=1), "fallback does not match"),
+    ("verdicts", lambda verdicts: verdicts[1].update(fallback=None), "fallback does not match"),
+    ("verdicts", lambda verdicts: verdicts[1].pop("same_family"), "same_family must be a boolean"),
+    ("verdicts", lambda verdicts: verdicts[1].update(family_fallback=0), "family_fallback must be a boolean"),
     ("verdicts", lambda verdicts: verdicts[1].update(verdict="holds"), "invalid verdict"),
     ("verdicts", lambda verdicts: verdicts[1].update(severity="major"), "invalid severity"),
     ("verdicts", lambda verdicts: verdicts[1].update(raised_severity="major"), "invalid raised_severity"),

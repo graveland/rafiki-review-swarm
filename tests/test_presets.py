@@ -9,6 +9,7 @@ import re
 import pytest
 
 from review_swarm.common import PRESETS, PROMPTS, last_json_block, render_prompt
+from review_swarm.pr_claims import validate_vote
 from review_swarm.presets import checkout_seats, resolved_preset
 
 # Mirrors rafiki pkg/presets Validate. Present-but-empty counts as set there.
@@ -53,7 +54,7 @@ def test_claim_seat_is_read_only(filename, name, model, prompt):
 @pytest.mark.parametrize("prompt,fields,keys", [
     ("task-pr-claim-merge.md", {"buckets": '[{"file": "example.py", "rows": []}]'}, {"claims"}),
     ("task-pr-claim-verifier.md", {
-        "claim": '{"id": "C99"}',
+        "claim": '{"id": "C01"}',
         "base_rules": "Comparison enabled.",
         "severity_rubric": "Severity rules go here.",
         "quality_rules": "Quality rules go here.",
@@ -67,4 +68,7 @@ def test_claim_task_renders_exact_template_variables(prompt, fields, keys):
     assert not re.search(variables, rendered)
     assert all(value in rendered for value in fields.values())
     assert rendered.count("```json\n") == 1
-    assert last_json_block(rendered).keys() == keys
+    example = last_json_block(rendered)
+    assert example.keys() == keys
+    if prompt == "task-pr-claim-verifier.md":
+        assert validate_vote("C01", example, compare_base=True) == example

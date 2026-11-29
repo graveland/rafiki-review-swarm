@@ -14,7 +14,7 @@ FORMAT = "claim-v1"
 _CLAIM_ID = re.compile(r"C[0-9]+")
 _ROW_ID = re.compile(r"R[0-9]{6,}")
 _TEXT_FIELDS = ("title", "mechanism", "consequence")
-_CANONICAL_FIELDS = (*_TEXT_FIELDS, "file", "line", "members", "representative", "fallback")
+_CANONICAL_FIELDS = (*_TEXT_FIELDS, "file", "line", "members", "representative")
 _KNOWN_FAMILIES = {"openai", "anthropic"}
 
 
@@ -156,7 +156,7 @@ def merge_claims(rows, doc):
         if reason := "; ".join(filter(None, problems)):
             notes.append(f"claims[{i}] ({claim_id!r}), affected rows {members!r}: {reason}")
             continue
-        claims.append({**{k: group[k] for k in _CANONICAL_FIELDS if k not in ("members", "fallback")},
+        claims.append({**{k: group[k] for k in _CANONICAL_FIELDS if k != "members"},
                        "members": sorted(members, key=order.__getitem__), "fallback": False})
         retained.update(members)
 
@@ -212,8 +212,8 @@ def validate_vote(claim_id, raw, *, compare_base):
     """Check shape and evidence presence, not the accuracy of a quotation."""
     if not isinstance(raw, dict):
         raise ValueError("vote must be an object")
-    if raw.get("claim_id") != claim_id:
-        raise ValueError(f"claim_id must match {claim_id!r}")
+    if raw.get("claim") != claim_id:
+        raise ValueError(f"claim must match {claim_id!r}")
     verdict, severity = raw.get("verdict"), raw.get("severity")
     if verdict not in VOTE_VERDICTS:
         raise ValueError("invalid verdict")
@@ -294,7 +294,7 @@ def _claim_order(claim):
 
 
 def load_claim_rows(vdir):
-    """Read a claim-v1 attempt, rejecting incomplete or inconsistent artifacts."""
+    """Read a claim-v1 attempt and enrich verdicts with the merge fallback flag."""
     vdir = Path(vdir)
     state_path = vdir / "state.json"
     _versioned_object(_decode(_read(state_path), state_path), state_path)
@@ -347,6 +347,9 @@ def load_claim_rows(vdir):
             value = verdict.get(key)
             _require(type(value) is type(canonical[key]) and value == canonical[key], where,
                      f"{claim_id} {key} does not match merge.json")
+        fallback = canonical["fallback"]
+        if "fallback" in verdict:
+            _require(verdict["fallback"] is fallback, where, f"{claim_id} fallback does not match merge.json")
         _require(verdict.get("verdict") in (*VOTE_VERDICTS, "contested"), where, "invalid verdict")
         for key in ("severity", "raised_severity"):
             _require(verdict.get(key) in SEVERITIES, where, f"invalid {key}")
@@ -355,7 +358,9 @@ def load_claim_rows(vdir):
             values = verdict.get(key)
             _require(isinstance(values, list) and all(isinstance(v, str) for v in values),
                      where, f"{key} must be a list of strings")
-        verdicts[claim_id] = verdict
+        for key in ("same_family", "family_fallback"):
+            _require(type(verdict.get(key)) is bool, where, f"{key} must be a boolean")
+        verdicts[claim_id] = dict(verdict, fallback=fallback)
     _require(verdicts.keys() == claims.keys(), verdict_path,
              f"missing verdicts for {sorted(claims.keys() - verdicts.keys())!r}")
     return sorted(verdicts.values(), key=_claim_order), raw_by_row_id
