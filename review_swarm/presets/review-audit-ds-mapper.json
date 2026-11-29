@@ -10,7 +10,9 @@
     "ls"
   ],
   "skills": [],
-  "mcp_servers": [],
+  "mcp_servers": [
+    "codescan"
+  ],
   "context_files": false,
   "append_system_prompt": "{{seat-common.md}}\n\n{{seat-mapper.md}}",
   "max_cost": 1,
