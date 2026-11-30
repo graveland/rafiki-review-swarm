@@ -1266,12 +1266,16 @@ def test_compare_pr_regrades_v1_by_head_and_reports_ungated_discovery(tmp_path):
     [result] = analysis.compare_pr(home, [run_id])
     assert result["format"] == "claim-v1" and result["verdict_semantics"] == "reachability"
     assert result["test_established_cases"] == 3 and result["discovered_test_established_cases"] == 2
-    assert result["discovery_recall"] == pytest.approx(0.6667)
+    assert result["discovery_recall"] is None and result["unresolved_test_established_cases"] == 1
     assert result["classification_cases_measured"] == 2 and result["classification_accuracy"] == 1
     assert result["real_attribution_counts"]["pre-existing"] == 1
     assert result["classification"][0]["observed"] == ["real"]
     assert result["classification"][2]["classification_pass"] is None
     assert (vdir / "verdicts.jsonl").read_bytes() == before
+    write_jsonl(rdir / "grades.jsonl", [{"issue": "verify/01/gold/case/C", "alignment_review": "missing"}])
+    [reviewed] = analysis.compare_pr(home, [run_id])
+    assert reviewed["unresolved_test_established_cases"] == 0
+    assert reviewed["discovery_recall"] == pytest.approx(0.6667)
     rows[1]["votes"] = [{"slot": 1, "verdict": None, "error": "timeout"}]
     write_jsonl(path, rows)
     [result] = analysis.compare_pr(home, [run_id])

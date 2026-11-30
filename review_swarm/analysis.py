@@ -1008,6 +1008,7 @@ def claim_comparison(attempt, verdicts, raw, gold, records, *, reachability=Fals
     if reachability:
         tested = [c for c in classification if c["test_established"]]
         raised = [c for c in tested if c["discovered"]]
+        unresolved = [c for c in tested if c["status"] in ("unaligned", "ambiguous")]
         measured = [c for c in raised if not c["claims_with_missing_ballots"]]
         for c in tested:
             acceptable = {c["expected"]} | ({"unproven"} if c["expected"] == "not-real" else set())
@@ -1016,8 +1017,8 @@ def claim_comparison(attempt, verdicts, raw, gold, records, *, reachability=Fals
         passed = sum(c["classification_pass"] is True for c in measured)
         result.update(
             verdict_semantics="reachability", test_established_cases=len(tested),
-            discovered_test_established_cases=len(raised),
-            discovery_recall=round(len(raised) / len(tested), 4) if tested else None,
+            discovered_test_established_cases=len(raised), unresolved_test_established_cases=len(unresolved),
+            discovery_recall=round(len(raised) / len(tested), 4) if tested and not unresolved else None,
             classification_cases_measured=len(measured), classification_correct=passed if measured else None,
             classification_accuracy=round(passed / len(measured), 4) if measured else None,
             classification_basis="test-established cases with resolved discovery and complete ballots only; "
