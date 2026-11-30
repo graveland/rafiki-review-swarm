@@ -1072,3 +1072,19 @@ def test_v2_unverifiable_production_citation_becomes_missing_vote(tmp_path, fake
     [row], _ = pr_claims.load_claim_rows(vdir)
     assert row["verdict"] == "unproven"
     assert len(row["votes"]) == 1 and match in row["votes"][0]["error"]
+
+
+def test_documented_action_can_cite_frozen_packet_but_not_arbitrary_files(tmp_path):
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    packet = tmp_path / "packet"
+    packet.mkdir()
+    (packet / "intent.md").write_text("Operators may reconfigure the endpoint.\n")
+    (packet / "other.md").write_text("Operators may reconfigure the endpoint.\n")
+    evidence = {"source": "documented-action", "file": "packet/intent.md", "line": 1,
+                "quote": "Operators may reconfigure the endpoint."}
+    pr_verify.check_precondition_quotes(tree, {"preconditions": [evidence]})
+    for changes in ({"source": "production-code"}, {"file": "packet/other.md"},
+                    {"file": "../packet/intent.md"}, {"quote": "Different action"}):
+        with pytest.raises(ValueError):
+            pr_verify.check_precondition_quotes(tree, {"preconditions": [dict(evidence, **changes)]})

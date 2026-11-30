@@ -447,11 +447,12 @@ def test_v2_rejects_incomplete_evidence(changes, match):
 
 def test_v1_projection_reaggregates_attribution_only_dispute_and_preserves_missing_slots(tmp_path):
     merge, rows = disk_fixture(2)
-    rows[0].update(verdict="contested", severity="none", votes=[vote(severity="S2"),
-                   vote(verdict="pre-existing", severity="S3")])
-    rows[1].update(verdict="unproven", votes=[{"verdict": None, "error": "timeout"},
-                                            vote(claim="C02", trigger="")])
+    rows[0].update(verdict="contested", severity="none", votes=[vote(severity="S2", slot=1),
+                   vote(verdict="pre-existing", severity="S3", slot=2)])
+    rows[1].update(verdict="unproven", votes=[{"slot": 1, "verdict": None, "error": "timeout"},
+                                            vote(claim="C02", trigger="", slot=2)])
     persist(tmp_path, merge, rows)
+    (tmp_path / "state.json").write_text(json.dumps({"format": "claim-v1", "config": {"per_claim": 2}}))
     native, _ = pc.load_claim_rows(tmp_path)
     projected, _ = pc.load_claim_rows(tmp_path, reachability=True)
     assert native[0]["verdict"] == "contested"
@@ -462,3 +463,15 @@ def test_v1_projection_reaggregates_attribution_only_dispute_and_preserves_missi
     assert projected[1]["votes"][0]["error"] == "timeout"
     assert projected[1]["votes"][1]["error"].startswith("invalid historical vote")
     assert pc.load_claim_rows(tmp_path)[0] == native
+
+
+@pytest.mark.parametrize("kind", ["escalated", "duplicate", "empty"])
+def test_v1_projection_does_not_certify_missing_or_duplicate_required_votes(kind):
+    cfg = {"per_claim": 1, "escalate": ["S1"], "escalate_to": 2, "compare_base": True}
+    first = vote(slot=1)
+    votes = [first] if kind == "escalated" else [first, first.copy()] if kind == "duplicate" else []
+    row = {"id": "C01", "verdict": "introduced", "severity": "S1", "votes": votes}
+    projected = pc._project_v1_row(row, cfg)
+    assert (projected["verdict"], projected["severity"]) == ("unproven", "none")
+    assert any(v["verdict"] is None for v in projected["votes"])
+    assert all("preconditions" not in v for v in projected["votes"])

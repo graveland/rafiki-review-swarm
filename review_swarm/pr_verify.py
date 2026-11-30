@@ -1080,12 +1080,16 @@ def safe_read_path(root, path):
 def check_precondition_quotes(tree, vote):
     """Check literal head excerpts without executing or interpreting source code."""
     for condition in vote["preconditions"]:
-        path = safe_read_path(tree, condition["file"])
+        file = condition["file"]
+        if condition["source"] == "documented-action" and file in ("packet/intent.md", "packet/threads.md"):
+            path = safe_read_path(tree.parent, file)
+        else:
+            path = safe_read_path(tree, file)
         line = condition["line"] - 1
         quote = condition["quote"].strip().splitlines()
         try:
             if path is None or not path.is_file():
-                raise ValueError("not a file inside the frozen head")
+                raise ValueError("not a file inside the frozen head or a permitted packet document")
             with path.open(encoding="utf-8") as fh:
                 excerpt = list(itertools.islice(fh, line, line + len(quote)))
             quoted = "\n".join(part.strip() for part in quote)

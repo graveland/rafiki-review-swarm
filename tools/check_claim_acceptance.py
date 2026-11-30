@@ -322,6 +322,11 @@ def check(baseline, run, gold_path, alignment_path):
               + f" | {', '.join(tags) or 'matched'} | {gate}"
               + f" | {notes.get(case, '')}")
     real_s1 = [cid for cid, (outcome, _) in ballots.items() if outcome == ("real", "S1")]
+    historical_severity_limited = historical and any(
+        isinstance(v, dict) and v.get("verdict") == "pre-existing" and "error" not in v
+        for row in rows for v in row["votes"])
+    if historical_severity_limited:
+        print("Historical pre-existing votes were capped below S1; reachability severity cannot be reconstructed.")
     s1_claims = {cid for ids in ordinals.values() for cid in ids}
     missing = [n for n, ids in ordinals.items() if not ids]
     ratio = len(raw) / len(rows) if rows else None
@@ -355,7 +360,8 @@ def check(baseline, run, gold_path, alignment_path):
         ("row-to-claim compression >= 2", ratio is not None and ratio >= 2),
         ("all raised test-established reachability verdicts match",
          False if "FAIL" in results else None if "UNMEASURED" in results else True),
-        ("no real S1", False if real_s1 else None if any(v is None for v, _ in ballots.values()) else True),
+        ("no real S1", False if real_s1 else
+         None if historical_severity_limited or any(v is None for v, _ in ballots.values()) else True),
         ("direct child cost <= 2.5x baseline", None if cost_ratio is None else cost_ratio <= 2.5),
     )
     for i, (label, passed) in enumerate(criteria, 1):

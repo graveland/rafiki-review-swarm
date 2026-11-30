@@ -123,7 +123,7 @@ def test_claim_grade_is_attempt_scoped_and_preserves_human_annotations(tmp_path)
     assert first["verify/02/C01"]["gold_expected_verdict"] == "real"
     assert "expected_verdict" not in first["verify/02/C01"]
     assert first["verify/02/C01"]["actual_verdict"] == "unproven"
-    assert first["verify/02/C02"]["actual_verdict"] == "not-real"
+    assert first["verify/02/C02"]["actual_verdict"] == "unproven"  # no recorded vote
     analysis.set_disposition(rdir, "verify/02/C01", "need-info", "new note")
     analysis.grade(home, SimpleNamespace(run=run_id, verify="01,02"))
     result = {g["issue"]: g for g in analysis.sheet_records(rdir)}

@@ -470,25 +470,45 @@ def _project_v1_row(row, config):
     old = row["verdict"]
     projected = dict(row, verdict=reachability_verdict(old),
                      attribution=old if old in ATTRIBUTIONS[:-1] else "unknown", historical_verdict=old)
-    votes, valid = [], []
-    for slot in row["votes"]:
-        vote = slot.copy() if isinstance(slot, dict) else {"verdict": None, "error": "invalid historical slot"}
-        label = vote.get("verdict")
-        if label is not None:
-            try:
-                validate_vote(row["id"], vote, compare_base=config.get("compare_base", True), format=LEGACY_FORMAT)
-            except ValueError as exc:
-                vote.update(verdict=None, error=vote.get("error") or f"invalid historical vote: {exc}",
-                            historical_verdict=label)
-            else:
-                vote.update(verdict=reachability_verdict(label),
-                            attribution=label if label in ATTRIBUTIONS[:-1] else "unknown", historical_verdict=label)
-                valid.append(vote)
+    by_slot = {}
+    for item in row["votes"]:
+        if isinstance(item, dict) and _positive_int(item.get("slot")):
+            by_slot.setdefault(item["slot"], []).append(item)
+    valid, errors = {}, {}
+    for number, entries in by_slot.items():
+        if len(entries) != 1:
+            errors[number] = "duplicate historical slot"
+            continue
+        if "error" in entries[0]:
+            errors[number] = entries[0]["error"]
+            continue
+        try:
+            vote = validate_vote(row["id"], entries[0], compare_base=config.get("compare_base", True),
+                                 format=LEGACY_FORMAT)
+        except ValueError as exc:
+            errors[number] = f"invalid historical vote: {exc}"
+            continue
+        valid[number] = vote
+    baseline = config.get("per_claim", 1)
+    baseline = baseline if _positive_int(baseline) else 1
+    first = valid.get(1)
+    required = baseline
+    if (first and first["verdict"] in PR_VERDICTS and first["severity"] in config.get("escalate", [])):
+        extra = config.get("escalate_to", baseline)
+        required = max(baseline, extra) if _positive_int(extra) else baseline
+    votes = []
+    for number in range(1, required + 1):
+        if number not in valid:
+            votes.append({"slot": number, "verdict": None, "error": errors.get(number, "missing historical vote")})
+            continue
+        vote = valid[number].copy()
+        label = vote["verdict"]
+        vote.update(verdict=reachability_verdict(label),
+                    attribution=label if label in ATTRIBUTIONS[:-1] else "unknown", historical_verdict=label)
         votes.append(vote)
-    if votes:
-        baseline = config.get("per_claim")
-        required = max(len(votes), baseline) if _positive_int(baseline) else len(votes)
-        projected["verdict"], projected["severity"] = aggregate_votes(valid, required)
-        projected["attribution"] = (aggregate_attribution(valid) if projected["verdict"] == "real" else "unknown")
+    complete = all(v.get("verdict") is not None for v in votes)
+    projected["verdict"], projected["severity"] = (aggregate_votes(votes, required) if complete
+                                                    else ("unproven", "none"))
+    projected["attribution"] = (aggregate_attribution(votes) if projected["verdict"] == "real" else "unknown")
     projected["votes"] = votes
     return projected

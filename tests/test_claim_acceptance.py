@@ -164,9 +164,11 @@ def test_historical_positives_project_to_real_independent_of_attribution(calibra
     _, _, _, _, blocks, doc, save = calibration
     set_label(blocks, doc["cases"]["C"][0], verdict, "S3")
     save()
-    assert run_cli(calibration) == 0
+    assert run_cli(calibration) == (1 if verdict == "pre-existing" else 0)
     text = capsys.readouterr().out
     assert f"[{verdict}] | matched | PASS" in text
+    if verdict == "pre-existing":
+        assert "3. UNMEASURED:" in text and "capped below S1" in text
 
 
 def test_missing_cases_affect_discovery_only_and_static_mismatch_is_report_only(calibration, capsys):

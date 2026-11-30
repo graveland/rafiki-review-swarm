@@ -1257,9 +1257,9 @@ def test_compare_pr_regrades_v1_by_head_and_reports_ungated_discovery(tmp_path):
                                ("unproven", "none", [member("pkg/b.go", 101, "confirmed", "Case B")])])
     path = vdir / "verdicts.jsonl"
     rows = analysis.read_object_rows(path)
-    rows[0]["votes"] = [{"claim": "C01", "verdict": "pre-existing", "severity": "S2",
+    rows[0]["votes"] = [{"slot": 1, "claim": "C01", "verdict": "pre-existing", "severity": "S2",
                          "trigger": "head line", "base": "base line", "checked": ["head", "base"], "refutation": ""}]
-    rows[1]["votes"] = [{"claim": "C02", "verdict": "unproven", "severity": "none",
+    rows[1]["votes"] = [{"slot": 1, "claim": "C02", "verdict": "unproven", "severity": "none",
                          "trigger": "", "base": "", "checked": [], "refutation": "evidence unavailable"}]
     write_jsonl(path, rows)
     before = path.read_bytes()
@@ -1272,9 +1272,14 @@ def test_compare_pr_regrades_v1_by_head_and_reports_ungated_discovery(tmp_path):
     assert result["classification"][0]["observed"] == ["real"]
     assert result["classification"][2]["classification_pass"] is None
     assert (vdir / "verdicts.jsonl").read_bytes() == before
-    rows[1]["votes"] = [{"verdict": None, "error": "timeout"}]
+    rows[1]["votes"] = [{"slot": 1, "verdict": None, "error": "timeout"}]
     write_jsonl(path, rows)
     [result] = analysis.compare_pr(home, [run_id])
     assert result["discovered_test_established_cases"] == 2 and result["classification_cases_measured"] == 1
     assert result["classification"][1]["claims_with_missing_ballots"] == ["C02"]
     assert result["classification"][1]["classification_pass"] is None
+    rows[0]["votes"].append(rows[0]["votes"][0].copy())
+    write_jsonl(path, rows)
+    [result] = analysis.compare_pr(home, [run_id])
+    assert result["classification"][0]["claims_with_missing_ballots"] == ["C01"]
+    assert result["classification"][0]["classification_pass"] is None
