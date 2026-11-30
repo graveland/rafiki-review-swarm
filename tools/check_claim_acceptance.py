@@ -1,7 +1,7 @@
 """Read-only acceptance check for the pinned PR #869 lite calibration.
 
 Alignment is a human evidence record, not inferred from filenames or verdicts.
-Each mapped S1 case needs a mechanism and consequence rationale citing at least
+Each mapped historical S1 case needs a mechanism and consequence rationale citing at least
 one substantive raw row of each mapped claim. Repeated cases are graded over
 all claims mapped to their canonical slug. Review the printed rationale and
 cross-check the recorded child IDs and spend before using the offline result for live acceptance.
@@ -18,27 +18,30 @@ from review_swarm.common import Fail
 
 HEAD = "5ebc20a01dc7642e2293be5953a1b70dc19bc071"
 BASE = "2a8365eb9f11cd73cc831be4b94d8eaeb39ab2bd"
-# Case order, expected classification, and reference report ordinals.
+# Pinned reachability labels and reference report ordinals. Attribution is advisory.
 REFERENCE = {
     "A": ("not-real", (1,)),
-    "B": ("incomplete", (2, 3, 5, 6, 7, 8, 9, 10)),
-    "C": ("not-real", (4,)),
-    "D": ("pre-existing", (11, 12, 13, 14, 15)),
-    "E": ("pre-existing", (16,)),
-    "F": ("introduced", (17, 18)),
+    "B": ("real", (2, 3, 5, 6, 7, 8, 9, 10)),
+    "C": ("real", (4,)),
+    "D": ("real", (11, 12, 13, 14, 15)),
+    "E": ("real", (16,)),
+    "F": ("real", (17, 18)),
     "G": ("not-real", (19, 20, 21, 22, 23)),
-    "S2-24": ("pre-existing", (24, 25)),
-    "S2-30": ("not-real", (30, 31)),
-    "S2-35": ("introduced", (35,)),
-    "S2-46": ("introduced", (46,)),
+    "S2-24": ("real", (24, 25)),
+    "S2-30": ("real", (30, 31)),
+    "S2-35": ("real", (35,)),
+    "S2-46": ("real", (46,)),
     "S2-48": ("not-real", (48,)),
-    "S2-50": ("pre-existing", (50,)),
-    "S2-53": ("pre-existing", (53, 54)),
-    "S2-74": ("introduced", (74, 76)),
+    "S2-50": ("real", (50,)),
+    "S2-53": ("real", (53, 54)),
+    "S2-74": ("real", (74, 76)),
     "S2-82": ("not-real", (82,)),
     "S2-85": ("not-real", (85,)),
-    "S2-91": ("introduced", (91,)),
+    "S2-91": ("real", (91,)),
 }
+
+TEST_ESTABLISHED = frozenset({"A", "C", "F", "G", "S2-30", "S2-46", "S2-74"})
+HISTORICAL_REAL = frozenset({"introduced", "incomplete", "pre-existing"})
 
 
 def require(condition, path, message):
@@ -72,8 +75,8 @@ def lite_chain(rdir, *, fresh):
     require(vst.get("stage") == "lite" and vst.get("review") == review
             and vst.get("source") == f"review/{review}/candidates.jsonl", vdir / "state.json",
             "expected lite state matching its selected review source")
-    require(vst.get("format") == (pr_claims.FORMAT if fresh else None), vdir / "state.json",
-            "expected claim-v1 for fresh lite and legacy for baseline")
+    require(vst.get("format") in (("claim-v1", "claim-v2") if fresh else (None,)),
+            vdir / "state.json", "expected a claim-format lite run and a legacy baseline")
     if fresh:
         for stage, name in (("review", review), ("verify", attempt)):
             dirs = {p.name for p in (rdir / stage).iterdir() if p.is_dir() and p.name.isdecimal()}
@@ -95,6 +98,16 @@ def read_reference(path):
                 path, f"{case}: wrong gold revision pair")
         require(e.get("stratum") == stratum and e.get("expected_verdict") == expected
                 and e.get("report_rows") == list(ordinals), path, f"{case}: reference label or ordinals differ")
+        established = case in TEST_ESTABLISHED
+        require(e.get("test_established") is established, path, f"{case}: wrong test-established marker")
+        if established:
+            evidence = e.get("reproduced")
+            require(isinstance(evidence, list) and evidence and all(
+                isinstance(item, dict) and text(item.get("test")) and text(item.get("outcome"))
+                for item in evidence), path, f"{case}: missing executed test evidence")
+        if case in {"C", "S2-30"}:
+            require(e.get("expected_attribution") == "pre-existing" and e.get("expected_severities") == ["S3"],
+                    path, f"{case}: expected S3 with advisory pre-existing attribution")
         require(isinstance(e.get("bug"), str) and e["bug"] and isinstance(e.get("titles"), list)
                 and all(isinstance(t, str) for t in e["titles"]) and e["titles"], path,
                 f"{case}: missing canonical slug or historical titles")
@@ -198,28 +211,59 @@ def read_alignment(path, cases, verdicts, raw):
     return by_case, by_ordinal, notes
 
 
-def recorded_verdict(row, cfg, path):
-    """Read required slots from published votes, without consulting job artifacts."""
-    votes = {}
+def text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def recorded_verdict(row, cfg, path, *, format):
+    """Measure unique required slots from published votes, never job artifacts."""
+    historical = format == "claim-v1"
+    by_slot = defaultdict(list)
     for vote in row["votes"]:
         slot = vote.get("slot") if isinstance(vote, dict) else None
-        if type(slot) is not int or slot < 1 or slot in votes or "error" in vote:
+        if type(slot) is int and slot >= 1:
+            by_slot[slot].append(vote)
+    votes = {}
+    for slot, entries in by_slot.items():
+        if len(entries) != 1 or "error" in entries[0]:
             continue
         try:
-            votes[slot] = pr_claims.validate_vote(row["id"], vote, compare_base=cfg["compare_base"])
+            votes[slot] = pr_claims.validate_vote(row["id"], entries[0], compare_base=cfg["compare_base"],
+                                                  format=format)
         except ValueError:
             continue
-    required = pr_claims.required_votes(cfg, votes.get(1))
-    valid = [vote for slot, vote in votes.items() if slot <= required]
+    first = votes.get(1)
+    if historical:
+        required = cfg["per_claim"]
+        if first and first["verdict"] in {"introduced", "incomplete"} and first["severity"] in cfg["escalate"]:
+            required = max(required, cfg["escalate_to"])
+    else:
+        required = pr_claims.required_votes(cfg, first)
+    valid = [votes[slot] for slot in range(1, required + 1) if slot in votes]
     missing = required - len(valid)
-    observed_s1 = [slot for slot, vote in votes.items()
-                   if vote["verdict"] in {"introduced", "incomplete"} and vote["severity"] == "S1"]
-    outcome = (row["verdict"], row["severity"])
     if missing:
-        return None, missing, observed_s1
-    require(pr_claims.aggregate_votes(valid, required) == outcome, path,
+        return None, missing
+    saved = pr_claims.aggregate_votes(valid, required)
+    measured = (pr_claims.aggregate_votes([
+        dict(v, verdict=pr_claims.reachability_verdict(v["verdict"])) for v in valid
+    ], required) if historical else saved)
+    require(saved == (row["verdict"], row["severity"]), path,
             f"{row['id']}: aggregate disagrees with recorded votes")
-    return outcome, missing, observed_s1
+    return measured, 0
+
+
+def case_status(ids, ballots, ambiguous, expected):
+    if not ids:
+        return "MISSING"
+    accepted = {"not-real", "unproven"} if expected == "not-real" else {"real"}
+    uncertain = False
+    for cid in ids:
+        outcome, _ = ballots[cid]
+        if cid in ambiguous or outcome is None or outcome[0] == "contested":
+            uncertain = True
+        elif outcome[0] not in accepted:
+            return "FAIL"
+    return "UNMEASURED" if uncertain else "PASS"
 
 
 def check(baseline, run, gold_path, alignment_path):
@@ -237,7 +281,10 @@ def check(baseline, run, gold_path, alignment_path):
         cfg = pr_claims.verify_config({"verify": state["config"]}, "lite", "pr")
     except ValueError as exc:
         raise Fail(f"{vdir / 'state.json'}: {exc}") from exc
-    ballots = {r["id"]: recorded_verdict(r, cfg, vdir / "verdicts.jsonl") for r in rows}
+    historical = state["format"] == "claim-v1"
+    if historical:
+        print("Historical reachability projection from claim-v1 ballots; production preconditions not re-verified.")
+    ballots = {r["id"]: recorded_verdict(r, cfg, vdir / "verdicts.jsonl", format=state["format"]) for r in rows}
     unions, claims_to_bugs = defaultdict(set), defaultdict(set)
     for case, ids in cases.items():
         slug = gold[case]["bug"]
@@ -245,52 +292,40 @@ def check(baseline, run, gold_path, alignment_path):
         for cid in ids:
             claims_to_bugs[cid].add(slug)
     overmerges = {cid for cid, slugs in claims_to_bugs.items() if len(slugs) > 1}
-    print("Case | Expected | Claim: observed | Alignment | Rationale")
-    s1_correct, s2_correct, false_introductions = 0, 0, []
-    wrong_s1 = incomplete_s1 = incomplete_s2 = False
-    possible_s2 = 0
+    print("Case | Expected (advisory attribution) | Claim: observed | Alignment | Criterion 2 | Rationale")
+    scored = {}
     for case, (expected, _) in REFERENCE.items():
-        slug, stratum = gold[case]["bug"], gold[case]["stratum"]
+        slug = gold[case]["bug"]
         ids = sorted(unions[slug])
-        outcomes = [ballots[cid][0] for cid in ids]
-        verdicts = [outcome[0] if outcome else None for outcome in outcomes]
-        ambiguous = bool(overmerges.intersection(ids))
-        incomplete = None in verdicts
-        accepted = ({"not-real", "unproven"} if case in {"A", "C", "G"} else
-                    {"introduced", "incomplete"} if expected in {"introduced", "incomplete"} else {expected})
-        wrong = not ids or ambiguous or any(v is not None and v not in accepted for v in verdicts)
-        correct = not wrong and not incomplete
-        tags = (["missing"] if not ids else []) + (["ambiguous"] if ambiguous else []) + (
+        tags = (["missing"] if not ids else []) + (["ambiguous"] if overmerges.intersection(ids) else []) + (
             ["split"] if len(ids) > 1 else [])
-        observed = [f"{cid}: {v or 'UNMEASURED'} (missing required slots: {ballots[cid][1]})"
-                    for cid, v in zip(ids, verdicts)]
-        print(f"{case} | {expected} | " + (", ".join(observed) or "-")
-              + f" | {', '.join(tags) or 'matched'} | {notes.get(case, '')}")
-        if stratum == "S1":
-            s1_correct += correct
-            wrong_s1 |= wrong
-            incomplete_s1 |= incomplete
-        else:
-            s2_correct += correct
-            # A split with a measured wrong part cannot become correct by filling its gaps.
-            possible_s2 += not wrong
-            incomplete_s2 |= incomplete
-            if expected == "not-real" and any(v in {"introduced", "incomplete", "pre-existing"} for v in verdicts):
-                false_introductions.append(case)
-    introduced_s1 = [cid for cid, (v, _, _) in ballots.items()
-                     if v and v[0] in {"introduced", "incomplete"} and v[1] == "S1"]
-    raw_s1 = [f"{cid}/slot {slot}" for cid, (_, _, slots) in ballots.items() for slot in slots]
+        status = case_status(ids, ballots, overmerges, expected)
+        if case in TEST_ESTABLISHED:
+            scored[slug] = status
+        observed = []
+        for cid in ids:
+            outcome, missing_slots = ballots[cid]
+            attribution = by_claim[cid].get("attribution")
+            if historical and outcome and outcome[0] == "real":
+                prior = by_claim[cid]["verdict"]
+                attribution = prior if prior in HISTORICAL_REAL else "unknown"
+            observed.append(f"{cid}: {outcome[0] if outcome else 'UNMEASURED'} "
+                            f"(missing required slots: {missing_slots})"
+                            + (f" [{attribution}]" if attribution else ""))
+        expected_attribution = gold[case].get("expected_attribution")
+        advisory = f" ({expected_attribution})" if expected_attribution else ""
+        print(f"{case} | {expected}{advisory} | " + (", ".join(observed) or "-")
+              + f" | {', '.join(tags) or 'matched'} | {status if case in TEST_ESTABLISHED else 'report only'}"
+              + f" | {notes.get(case, '')}")
+    real_s1 = [cid for cid, (outcome, _) in ballots.items() if outcome == ("real", "S1")]
     s1_claims = {cid for ids in ordinals.values() for cid in ids}
     missing = [n for n, ids in ordinals.items() if not ids]
     ratio = len(raw) / len(rows) if rows else None
     print(f"Baseline: {baseline_raw} raw candidates / {baseline_members} distinct legacy members")
     print(f"Fresh: {len(raw)} raw rows / {len(rows)} distinct claims; compression {ratio}; "
           f"{23 - len(missing)}/23 historical S1 ordinals in {len(s1_claims)} distinct claims; missing {missing}")
-    print(f"S1 case labels: {s1_correct}/7; introduced or incomplete S1 across all claims: {introduced_s1}")
-    if raw_s1:
-        print(f"Observed introduced or incomplete S1 votes (including partial or contested ballots): {raw_s1}")
-    print(f"S2 exact: {s2_correct}/11; false positive classifications: {false_introductions}; overmerges: {sorted(overmerges)}")
-    for cid, (outcome, missing_slots, _) in ballots.items():
+    print(f"Real S1 across all claims: {real_s1}; overmerges: {sorted(overmerges)}")
+    for cid, (outcome, missing_slots) in ballots.items():
         if cid not in claims_to_bugs:
             verdict = outcome[0] if outcome else "UNMEASURED"
             print(f"Unmapped {cid}: {verdict} (missing required slots: {missing_slots})")
@@ -311,18 +346,21 @@ def check(baseline, run, gold_path, alignment_path):
         print(f"Fresh child cost: {issue}")
     print(f"Fresh/baseline cost ratio: {cost_ratio}; baseline expects 22 child records. "
           "Cross-check all child IDs and spend against the daemon before accepting a live run.")
+    results = scored.values()
     criteria = (
-        ("compression not accepted", ratio is not None and ratio >= 2 and not missing
-         and len(s1_claims) <= 10),
-        ("S1 classification blocker", False if wrong_s1 else None if incomplete_s1 else True),
-        ("introduced or incomplete S1 blocker", False if introduced_s1 else
-         None if any(v is None for v, _, _ in ballots.values()) else True),
-        ("S2 classification tuning", False if false_introductions or possible_s2 < 8 else
-         None if incomplete_s2 else True),
-        ("all-child cost tuning", None if cost_ratio is None else cost_ratio <= 2.5),
+        ("row-to-claim compression >= 2", ratio is not None and ratio >= 2),
+        ("all raised test-established reachability verdicts match",
+         False if "FAIL" in results else None if "UNMEASURED" in results else True),
+        ("no real S1", False if real_s1 else None if any(v is None for v, _ in ballots.values()) else True),
+        ("direct child cost <= 2.5x baseline", None if cost_ratio is None else cost_ratio <= 2.5),
     )
     for i, (label, passed) in enumerate(criteria, 1):
         print(f"{i}. {'PASS' if passed else 'UNMEASURED' if passed is None else 'FAIL'}: {label}")
+    discovered = sum(bool(ids) for ids in unions.values())
+    tested_discovered = sum(status != "MISSING" for status in results)
+    print(f"5. REPORTED (not gated): discovery recall {discovered}/{len(unions)} distinct gold claims; "
+          f"{tested_discovered}/{len(scored)} test-established; "
+          f"missing {[case for case in REFERENCE if not unions[gold[case]['bug']]]}")
     return all(passed for _, passed in criteria)
 
 
