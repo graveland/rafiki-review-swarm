@@ -490,7 +490,7 @@ def test_claim_metrics_use_exact_members_and_separate_classification(tmp_path):
     r = one_row(home, run_id)
     assert r["format"] == "claim-v1"
     assert r["review"] == "03" and r["friction"] == 2
-    assert r["verdict_counts"] == {"introduced": 2, "pre-existing": 1, "not-real": 1, "unproven": 1,
+    assert r["verdict_counts"] == {"introduced": 2, "incomplete": 0, "pre-existing": 1, "not-real": 1, "unproven": 1,
                                    "contested": 1}
     assert r["raw_rows"] == 7 and r["distinct_claims"] == 6
     assert r["precision_numerator"] == 1 and r["precision_denominator"] == 2
@@ -508,6 +508,36 @@ def test_claim_metrics_use_exact_members_and_separate_classification(tmp_path):
     assert one_row(home, run_id)["all_child_dollars"] == 0
 
 
+def test_incomplete_claim_grade_and_comparison_keep_exact_classification(tmp_path):
+    gold = [dict(gold_entry(slug, titles=(slug,)), expected_verdict=expected)
+            for slug, expected in [("missed safeguard", "incomplete"), ("new consequence", "introduced"),
+                                   ("refuted safeguard", "not-real")]]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    key = "verify/01/C01"
+    rdir = make_run(home, run_id, grades=[{"issue": key, "grade": "real", "expected_verdict": "incomplete"}])
+    write_claim_attempt(rdir / "verify/01", [
+        ("incomplete", "S2", [member("pkg/a.go", 100, "confirmed", e["bug"])]) for e in gold
+    ])
+    analysis.grade(home, SimpleNamespace(run=run_id, verify="01"))
+    records = analysis.sheet_records(rdir, validate_claim_annotations=True)
+    claim = next(g for g in records if g["issue"] == key)
+    assert claim["gold_expected_verdict"] == claim["actual_verdict"] == claim["expected_verdict"] == "incomplete"
+    row = one_row(home, run_id)
+    assert row["verdict_counts"]["incomplete"] == 3
+    assert row["precision_numerator"] == 2 and row["precision_denominator"] == 3
+    assert row["incomplete_with_grade_or_exact_gold"] == 3 and row["incomplete_without_grade_or_exact_gold"] == 0
+    assert row["recall"] == 1 and row["gold_detected"] == ["missed safeguard", "new consequence"]
+    assert row["classification_correct"] == 1
+    assert all(c["observed"] == ["incomplete"] for c in row["classification"])
+
+    claim["grade"] = "wrong"
+    write_jsonl(rdir / "grades.jsonl", records)
+    row = one_row(home, run_id)
+    assert row["alignment_suggestions"]["C01"]["rejected"]
+    assert row["precision_numerator"] == 1 and row["gold_detected"] == ["new consequence"]
+
+
 def test_empty_claim_attempt_is_measured_and_missing_verdict_is_corruption(tmp_path):
     home = make_home(tmp_path, [gold_entry("positive")])
     run_id = "20260101-000001"
@@ -516,7 +546,7 @@ def test_empty_claim_attempt_is_measured_and_missing_verdict_is_corruption(tmp_p
     write_claim_attempt(vdir, [])
     r = one_row(home, run_id)
     assert r["recall"] == 0 and r["precision"] is None and r["raw_rows"] == r["distinct_claims"] == 0
-    assert set(r["verdict_counts"].values()) == {0} and len(r["verdict_counts"]) == 5
+    assert set(r["verdict_counts"].values()) == {0} and len(r["verdict_counts"]) == 6
     (vdir / "verdicts.jsonl").unlink()
     with pytest.raises(Fail, match="verdicts.jsonl"):
         one_row(home, run_id)
@@ -1056,7 +1086,7 @@ def test_present_gold_expected_verdict_requires_an_exact_label(tmp_path, grade, 
     rdir = make_run(home, run_id, verdicts=verdict_rows([
         ("legacy", "confirmed", [member("pkg/a.go", 100, "confirmed", "a title")]),
     ]))
-    pattern = r"/gold: case 'A': expected_verdict must be one of introduced, pre-existing, not-real, unproven, contested"
+    pattern = r"/gold: case 'A': expected_verdict must be one of introduced, incomplete, pre-existing, not-real, unproven, contested"
     with pytest.raises(Fail, match=pattern):
         one_row(home, run_id)  # Legacy compare must not silently drop malformed gold either.
     write_claim_attempt(rdir / "verify/01", [

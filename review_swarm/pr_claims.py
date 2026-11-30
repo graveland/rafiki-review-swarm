@@ -9,7 +9,8 @@ import re
 
 
 SEVERITIES = ("S1", "S2", "S3", "none")
-VOTE_VERDICTS = ("introduced", "pre-existing", "not-real", "unproven")
+PR_VERDICTS = ("introduced", "incomplete")
+VOTE_VERDICTS = (*PR_VERDICTS, "pre-existing", "not-real", "unproven")
 FORMAT = "claim-v1"
 _CLAIM_ID = re.compile(r"C[0-9]+")
 _ROW_ID = re.compile(r"R[0-9]{6,}")
@@ -235,7 +236,9 @@ def validate_vote(claim_id, raw, *, compare_base):
     checked = raw.get("checked")
     if not isinstance(checked, list) or not all(isinstance(item, str) for item in checked):
         raise ValueError("checked must be a list of strings")
-    if verdict in ("introduced", "pre-existing"):
+    if "added_guard" in raw and not isinstance(raw["added_guard"], str):
+        raise ValueError("added_guard must be a string")
+    if verdict in (*PR_VERDICTS, "pre-existing"):
         if not compare_base:
             raise ValueError("compare_base is required for a positive verdict")
         for key in ("trigger", "base"):
@@ -243,8 +246,10 @@ def validate_vote(claim_id, raw, *, compare_base):
                 raise ValueError(f"{key} evidence must be nonempty for a positive verdict")
         if not any(_present(item) for item in checked):
             raise ValueError("checked must contain evidence for a positive verdict")
-        if verdict == "introduced" and severity == "none":
-            raise ValueError("introduced requires severity S1, S2, or S3")
+        if verdict in PR_VERDICTS and severity == "none":
+            raise ValueError(f"{verdict} requires severity S1, S2, or S3")
+        if verdict == "incomplete" and not _present(raw.get("added_guard")):
+            raise ValueError("incomplete requires added_guard evidence: quoted head code and its missed case")
         if verdict == "pre-existing" and severity == "S1":
             raise ValueError("pre-existing cannot have severity S1")
     if verdict == "not-real" and not _present(raw["refutation"]):
@@ -255,7 +260,7 @@ def validate_vote(claim_id, raw, *, compare_base):
 def required_votes(cfg, first):
     """Escalate only for a valid qualifying vote in the first baseline slot."""
     baseline = cfg["per_claim"]
-    if first and first["verdict"] == "introduced" and first["severity"] in cfg["escalate"]:
+    if first and first["verdict"] in PR_VERDICTS and first["severity"] in cfg["escalate"]:
         return max(baseline, cfg["escalate_to"])
     return baseline
 

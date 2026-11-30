@@ -59,7 +59,7 @@ def positive(severity, *, result="introduced"):
                 base="base_tree/src/a.go:9 `return normal`", checked=["src/other.go:18"])
 
 
-def attempt(tmp_path, *, empty=False):
+def attempt(tmp_path, *, empty=False, include_incomplete=False):
     _, rdir = make_run(tmp_path, mode="delta")
     radir = rdir / "review" / "02"
     radir.mkdir()
@@ -121,6 +121,16 @@ def attempt(tmp_path, *, empty=False):
                     vote("not-real", "none", refutation="tree/src/a.go:10 prevents the result",
                          checked=["additional negative detail"]),
                     vote("not-real", "none", seat="check-b", family="openai", refutation="second refuting line")])]
+    if include_incomplete:
+        for severity in ("S3", "S2", "S1"):
+            raw = candidate(severity, f"safeguard gap {severity}", severity, "independent")
+            occurrence = dict(row_id=f"R{len(rows) + 1:06d}", candidate=raw)
+            claim = group(f"C{len(claims) + 1:02d}", [occurrence], fallback=False)
+            rows.append(occurrence)
+            claims.append(claim)
+            evidence = dict(positive(severity, result="incomplete"),
+                            added_guard="tree/src/a.go:10 `if blocked` misses requests without a key")
+            verdicts.append(verdict(claim, "incomplete", severity, severity, [evidence]))
     if empty:
         rows, claims, verdicts = [], [], []
     else:
@@ -130,15 +140,29 @@ def attempt(tmp_path, *, empty=False):
     return rdir, vdir, rows
 
 
+def test_report_orders_incomplete_by_verified_severity_and_counts_only_s1_s2(tmp_path):
+    rdir, _, _ = attempt(tmp_path, include_incomplete=True)
+    text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
+    assert "**3 S1+S2 claims against the PR (introduced or incomplete)**" in text
+    incomplete = "Incomplete (added safeguard misses a case)"
+    assert text.index("## Introduced") < text.index(f"## {incomplete}") < text.index("## Contested")
+    body = section(text, incomplete)
+    assert re.findall(r"^### (C\d+):", body, re.M) == ["C09", "C08", "C07"]
+    assert "Added safeguard / missed case: tree/src/a.go:10" in body
+    assert "misses requests without a key" in body
+    assert "| `verify/02/C08` | incomplete | S2 |" in text
+    assert "### R000010 (C08)" in text
+
+
 def test_claim_report_sections_headline_votes_and_provenance(tmp_path):
     rdir, _, _ = attempt(tmp_path)
     text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
     assert text.startswith("# Review: demo delta ")
-    assert "**1 introduced S1+S2 claim**" in text
-    assert "2 introduced; 1 contested; 1 pre-existing; 1 unproven; 1 not-real." in text
+    assert "**1 S1+S2 claim against the PR (introduced or incomplete)**" in text
+    assert "2 introduced; 0 incomplete; 1 contested; 1 pre-existing; 1 unproven; 1 not-real." in text
     assert "Pre-existing claims are not charged to the PR" in text
     assert re.findall(r"^## (.+)$", text, re.M) == [
-        "Introduced", "Contested", "Pre-existing", "Unproven", "Not real", "Checklist diagnostics",
+        "Introduced", "Incomplete (added safeguard misses a case)", "Contested", "Pre-existing", "Unproven", "Not real", "Checklist diagnostics",
         "Prior findings", "Triage", "Process", "Cost", "Appendix: raw rows", "Disposition"]
     introduced = section(text, "Introduced")
     assert re.findall(r"^### (C\d+):", introduced, re.M) == ["C01", "C02"]
@@ -199,7 +223,7 @@ def test_triage_and_raw_occurrences_are_lossless_and_deterministic(tmp_path):
 def test_empty_claim_attempt_does_not_use_old_full_format_or_attempt(tmp_path):
     rdir, _, _ = attempt(tmp_path, empty=True)
     text = pr_report.write_report(rdir, tmp_path / "empty.md").read_text()
-    assert "**0 introduced S1+S2 claims**" in text
+    assert "**0 S1+S2 claims against the PR (introduced or incomplete)**" in text
     assert "## Confirmed" not in text and "leaks a socket" not in text
     for _, title in pr_report.CLAIM_SECTIONS:
         assert section(text, title).strip() == "(none)"
@@ -274,7 +298,7 @@ def test_checklist_diagnostics_distinguish_incomplete_and_unchecked(tmp_path):
     assert "Review answers: 5 (4 checklist claims)." in checklist
     assert "Verification records: 3 (1 holds; 1 refuted; 1 incomplete)." in checklist
     assert "Checklist claims without a verification record: 1." in checklist
-    assert "**0 introduced S1+S2 claims**" in text
+    assert "**0 S1+S2 claims against the PR (introduced or incomplete)**" in text
 
 
 def test_claim_report_reads_fake_driver_output(tmp_path, fake_rafiki, monkeypatch):

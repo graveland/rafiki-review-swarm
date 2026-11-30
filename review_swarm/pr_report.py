@@ -725,7 +725,8 @@ def legacy_report(rdir, run, vdir, vstate):
     return lines
 
 
-CLAIM_SECTIONS = (("introduced", "Introduced"), ("contested", "Contested"),
+CLAIM_SECTIONS = (("introduced", "Introduced"), ("incomplete", "Incomplete (added safeguard misses a case)"),
+                  ("contested", "Contested"),
                   ("pre-existing", "Pre-existing"), ("unproven", "Unproven"),
                   ("not-real", "Not real"))
 
@@ -762,6 +763,7 @@ def claim_vote_lines(votes):
         overlap = "; same-family" if vote.get("same_family") is True else ""
         lines.append(f"- Vote {number}, {seat} (family: {family}{overlap}): {verdict}; severity: {tier}")
         for key, label in (("trigger", "Head / trigger"), ("base", "Base"),
+                           ("added_guard", "Added safeguard / missed case"),
                            ("refutation", "Refutation"), ("error", "Error")):
             if vote.get(key):
                 lines.append(f"  - {label}: {report_text(vote[key])}")
@@ -906,12 +908,12 @@ def claim_report(rdir, run, vdir, vstate):
     for row in sorted(rows, key=lambda r: (severity_rank(r["severity"]), r["file"], r["line"],
                                            pr_claims._claim_order(r), r["id"])):
         by_verdict[row["verdict"]].append(row)
-    introduced = by_verdict["introduced"]
-    high = sum(row["severity"] in ("S1", "S2") for row in introduced)
+    high = sum(row["severity"] in ("S1", "S2")
+               for verdict in pr_claims.PR_VERDICTS for row in by_verdict[verdict])
     lines = [f"# Review: {report_text(project_name(run))} {report_text(mode)} {report_text(target_label(run))}",
              "", f"Run {report_text(run.get('run_id') or rdir.name)}, "
              f"review/{radir.name if radir else '?'} and verify/{vdir.name}.", "",
-             f"**{plural(high, 'introduced S1+S2 claim', 'introduced S1+S2 claims')}**.", "",
+             f"**{plural(high, 'S1+S2 claim', 'S1+S2 claims')} against the PR (introduced or incomplete)**.", "",
              "; ".join(f"{len(by_verdict[verdict])} {verdict}" for verdict, _ in CLAIM_SECTIONS) + ".", "",
              "Forked reviewers share one source (`lite-fork`). Pre-existing claims are not charged to the PR.", ""]
     for verdict, title in CLAIM_SECTIONS:

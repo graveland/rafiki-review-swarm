@@ -552,7 +552,7 @@ def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite,
     assert sum(r["children"] for r in stats["seats"]) == len(rk._children)
     assert stats["cost_usd"] == pytest.approx(0.18)
     report = pr_report.write_report(rdir, rdir.parent / "claim-report.md").read_text()
-    assert "2 introduced S1+S2 claims" in report and "Checklist finding" in report and "R000005" in report
+    assert "2 S1+S2 claims against the PR (introduced or incomplete)" in report and "Checklist finding" in report and "R000005" in report
     gold = lite.home.projects / "demo/gold/bugs.jsonl"
     gold.write_text(json.dumps({"bug": "stale", "case": "stale-after-change", "commit": lite.run["head"],
                                 "grade": "real", "titles": ["Stale a"], "locations": ["src/a.py:1"],

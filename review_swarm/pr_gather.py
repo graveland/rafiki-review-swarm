@@ -540,7 +540,7 @@ def prior_rows(home, run):
         attempt = vfile.parent.relative_to(sdir).as_posix()
         rows = []
         for row in claims:
-            if row["verdict"] in ("introduced", "contested"):
+            if row["verdict"] in (*pr_claims.PR_VERDICTS, "contested"):
                 issue = f"{attempt}/{row['id']}"
                 rows.append({"id": issue, **{k: row[k] for k in ("title", "file", "line", "verdict")},
                              "claim": f"Mechanism: {row['mechanism']}\nConsequence: {row['consequence']}",
@@ -961,7 +961,7 @@ def estimate(rk, rdir, manifest):
             base_check = "disabled"
         else:
             base_check = "enabled" if manifest.get("base") and (rdir / "base_tree").is_dir() else "missing-base"
-        # Escalation requires a first introduced vote of a configured severity.
+        # Escalation requires a first introduced or incomplete vote of a configured severity.
         escalated = max(baseline, cfg["escalate_to"]) if cfg["escalate"] and base_check == "enabled" else baseline
         verifiers = list(dict.fromkeys(pjson["verifiers"][seat] for seat in sorted(pjson["verifiers"])))
 

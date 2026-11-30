@@ -248,10 +248,23 @@ def test_pre_existing_vote_accepts_non_s1_severity(severity):
     assert pc.validate_vote("C01", raw, compare_base=True) == raw
 
 
-@pytest.mark.parametrize("verdict", ["introduced", "pre-existing"])
+@pytest.mark.parametrize("verdict", ["introduced", "incomplete", "pre-existing"])
 def test_no_positive_verdict_without_comparison(verdict):
     with pytest.raises(ValueError, match="compare_base"):
         pc.validate_vote("C01", vote(verdict=verdict, severity="S2"), compare_base=False)
+
+
+def test_incomplete_vote_requires_base_trigger_and_separate_guard_evidence():
+    raw = vote(verdict="incomplete", severity="S2",
+               added_guard="tree/a.py:7 `if blocked:` skips requests without a key")
+    assert pc.validate_vote("C01", raw, compare_base=True) == raw
+    for key, value in [("base", ""), ("trigger", " "), ("added_guard", "\t"),
+                       ("added_guard", []), ("severity", "none")]:
+        with pytest.raises(ValueError, match=key):
+            pc.validate_vote("C01", dict(raw, **{key: value}), compare_base=True)
+    del raw["added_guard"]
+    with pytest.raises(ValueError, match="added_guard"):
+        pc.validate_vote("C01", raw, compare_base=True)
 
 
 def test_vote_validation_accepts_only_evidence_presence_contract():
@@ -280,6 +293,9 @@ def test_escalation_total_never_decreases_baseline():
 @pytest.mark.parametrize("votes,required,expected", [
     ([], 1, ("unproven", "none")), ([None, vote()], 2, ("unproven", "none")),
     ([vote(), vote(severity="S3")], 2, ("introduced", "S3")),
+    ([vote(verdict="incomplete", severity=s, added_guard="guard evidence") for s in ("S2", "S3")],
+     2, ("incomplete", "S3")),
+    ([vote(), vote(verdict="incomplete", added_guard="guard evidence")], 2, ("contested", "none")),
     ([vote(verdict="pre-existing", severity=s) for s in ("S2", "none")], 2, ("pre-existing", "none")),
     ([vote(), vote(verdict="unproven"), None], 3, ("contested", "none")),
     ([vote(verdict="not-real", refutation="no trigger")] * 2, 2, ("not-real", "none")),

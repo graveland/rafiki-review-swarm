@@ -886,7 +886,7 @@ def resolve_alignment(proposal, record, expected_by_slug, positives, legacy_nega
         reason = f"alignment rejected by human {human_rejection}"
         issue = f"{issue}; {reason}" if invalid_human else reason
     nonpositive_gold = bool(hits & legacy_negatives) or any(
-        expected not in (None, "introduced")
+        expected is not None and expected not in pr_claims.PR_VERDICTS
         for candidate in hits for expected in expected_by_slug[candidate])
     return {**proposal, "bug": None if issue else slug,
             "reviewed_bug": human, "ambiguous": bool(issue) and not rejected,
@@ -896,13 +896,14 @@ def resolve_alignment(proposal, record, expected_by_slug, positives, legacy_nega
 def claim_comparison(attempt, verdicts, raw, gold, records):
     by_slug, proposals = propose_alignment(verdicts, raw, gold)
     expected_by_slug = {slug: {expected_verdict(e) for e in entries} for slug, entries in by_slug.items()}
-    positives = {slug for slug, expected in expected_by_slug.items() if expected == {"introduced"}}
+    positives = {slug for slug, expected in expected_by_slug.items()
+                 if len(expected) == 1 and expected.issubset(pr_claims.PR_VERDICTS)}
     legacy_negatives = {slug for slug, entries in by_slug.items() if any(
         "expected_verdict" not in e and e.get("grade") in ("wrong", "nit") for e in entries)}
     counts = dict.fromkeys(CLAIM_VERDICTS, 0)
     matched, detected = set(), set()
-    numerator = evidence = 0
-    precision_measured = False
+    numerator = 0
+    evidence = dict.fromkeys(pr_claims.PR_VERDICTS, 0)
     for claim in verdicts:
         cid, actual = claim["id"], claim["verdict"]
         counts[actual] += 1
@@ -915,7 +916,7 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
         human_rejection = None
         if human_grade in ("nit", "wrong"):
             human_rejection = "grade"
-        elif record.get("expected_verdict") not in (None, "", "introduced"):
+        elif record.get("expected_verdict") not in (None, "", *pr_claims.PR_VERDICTS):
             human_rejection = "expected verdict"
         proposal, nonpositive_gold = resolve_alignment(
             proposals[cid], record, expected_by_slug, positives, legacy_negatives, human_rejection)
@@ -923,11 +924,10 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
         slug = proposal["bug"]
         if slug:
             matched.add(slug)
-        if actual != "introduced":
+        if actual not in pr_claims.PR_VERDICTS:
             continue
         has_grade_or_match = bool(slug or human_rejection or human_grade in REAL_GRADES)
-        evidence += has_grade_or_match
-        precision_measured |= has_grade_or_match
+        evidence[actual] += has_grade_or_match
         if human_rejection or nonpositive_gold:
             continue
         # Precision grades the claim. Only a resolved positive identity can
@@ -955,7 +955,7 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
                                "reviewed_missing": reviewed_missing,
                                "status": "ambiguous" if ambiguous else "split" if len(hits) > 1 else
                                "matched" if hits else "missing" if reviewed_missing or not verdicts else "unaligned"})
-    m = counts["introduced"]
+    m = sum(counts[v] for v in pr_claims.PR_VERDICTS)
     expected_cases = [c for c in classification if c["expected"] is not None]
     measured_cases = [c for c in expected_cases if c["status"] not in ("unaligned", "ambiguous")]
     correct = sum(c["observed"] == [c["expected"]] for c in measured_cases)
@@ -968,10 +968,10 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
             "recall": round(len(detected) / len(positives), 4) if positives and measured_positives == positives
             else None,
             "gold_positives_measured": len(measured_positives),
-            "precision": round(numerator / m, 4) if precision_measured else None,
+            "precision": round(numerator / m, 4) if any(evidence.values()) else None,
             "precision_numerator": numerator, "precision_denominator": m,
-            "introduced_with_grade_or_exact_gold": evidence,
-            "introduced_without_grade_or_exact_gold": m - evidence,
+            **{f"{v}_with_grade_or_exact_gold": evidence[v] for v in pr_claims.PR_VERDICTS},
+            **{f"{v}_without_grade_or_exact_gold": counts[v] - evidence[v] for v in pr_claims.PR_VERDICTS},
             "classification": classification, "classification_correct": correct if measured_cases else None,
             "classification_cases_measured": len(measured_cases),
             "classification_basis": "exact verdict labels on exact member or human-reviewed alignments; "
@@ -987,9 +987,10 @@ def grade_claims(home, rdir, run, attempts):
     lines = [f"# Grading sheet: run {run['run_id']}, verify {','.join(attempts)}", "",
              'Grade each claim once: set "grade" to real | nit | wrong | mixed in grades.jsonl.',
              'Dispositions are for triage only; "disagree" does not set a grade or change metrics.',
-             'A human "wrong" or "nit", or an explicit non-introduced "expected_verdict" on a claim, '
-             'denies introduction credit and rejects only introduced-positive gold alignments. '
-             'Negative and pre-existing matches still record the verifier\'s actual verdict.',
+             'Introduced and incomplete both count toward precision and recall; exact classification '
+             'still distinguishes them. A human "wrong" or "nit", or an explicit "expected_verdict" '
+             'other than introduced or incomplete, denies positive credit and rejects only positive '
+             'gold alignments. Negative and pre-existing matches still record the actual verdict.',
              '"Real" or "mixed" can count for precision without an alignment, but an exact or reviewed '
              'negative gold hit blocks that credit even in an overmerge. Nearby suggestions do not count as hits.',
              "Gold fields and alignment suggestions are proposals, not editable human judgments.",
@@ -1093,7 +1094,7 @@ def compare_pr(home, runs) -> list[dict]:
     was confirmed. Both count a member of a bucket, never only the bucket's
     representative: a bucket can hold several distinct issues.
 
-    Claim runs measure introduced-only precision. Human grades, not triage
+    Claim runs measure precision and recall for introduced and incomplete claims. Human grades, not triage
     dispositions, can override precision and reject alignments. Recall and exact
     verdict classification require strong alignment or a measured miss (an
     empty attempt or a human-reviewed missing case). Classification compares

@@ -157,7 +157,12 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
         assert not s["packet_files"] and Path(s["cwd"]) == rdir
         if s["preset"] != MERGER:
             assert payload["mechanism"] == quote + " missing guard"
-            assert "Base comparison enabled" in prompt and "base_tree/" in prompt
+            assert "Base comparison enabled after head reachability is established" in prompt
+            assert "Do not inspect `base_tree/` (base) unless you have first established reachability" in prompt
+            assert "stop and return `not-real` with that line" in prompt
+            assert "The same consequence on base cannot establish reachability on head" in prompt
+            assert "the PR adds no code on that path intended to prevent it" in prompt
+            assert 'in `added_guard`, quote the added safeguard' in prompt
 
 
 def test_partially_malformed_merge_keeps_all_occurrences_without_retry(tmp_path, fake_rafiki, monkeypatch):
@@ -267,15 +272,21 @@ def test_lite_checklist_refutation_becomes_finding_without_full_packet(tmp_path,
     assert read(rdir / "state.json")["status"] == "verifying"
 
 
+ADDED_GUARD = "tree/src/foo.go:10 `if blocked { return }` skips requests without a key"
+
+
 @pytest.mark.parametrize("raised, first, n, verdict", [
     (" s1 ", vote(severity="S2"), 1, "introduced"),
     ("S3", vote(severity="S1"), 2, "contested"),
+    ("S3", vote(verdict="incomplete", severity="S1", added_guard=ADDED_GUARD), 2, "contested"),
+    ("S1", vote(verdict="incomplete", severity="S2", added_guard=ADDED_GUARD), 1, "incomplete"),
+    ("S1", vote(verdict="incomplete", severity="S1"), 1, "unproven"),
     ("S1", vote(verdict="pre-existing", severity="S2"), 1, "pre-existing"),
     ("S3", vote(claim="C99", severity="S1"), 1, "unproven"),
     ("S3", dict(vote(severity="S1"), base=""), 1, "unproven"),
 ])
 def test_escalation_depends_on_the_first_valid_vote(tmp_path, fake_rafiki, monkeypatch, raised, first, n, verdict):
-    _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [dict(cand("a", "issue"), severity=raised)])
+    home, rdir, run, project = setup_case(tmp_path, fake_rafiki, [dict(cand("a", "issue"), severity=raised)])
     respond(fake_rafiki, monkeypatch, lambda k, _: {"claims": [group(1, "R000001")]} if k == "merge"
             else (first if "slot-01" in k else vote(verdict="not-real", severity="none")))
     vdir, stats = shared(fake_rafiki, rdir, run, project)
@@ -286,7 +297,15 @@ def test_escalation_depends_on_the_first_valid_vote(tmp_path, fake_rafiki, monke
     if verdict == "unproven":
         assert row["votes"][0]["verdict"] is None and row["votes"][0]["error"]
     if verdict == "contested":
-        assert [v["verdict"] for v in row["votes"]] == ["introduced", "not-real"]
+        assert [v["verdict"] for v in row["votes"]] == [first["verdict"], "not-real"]
+    if "added_guard" in first:
+        assert row["votes"][0]["added_guard"] == ADDED_GUARD
+        state = read(vdir / "state.json")
+        assert any((job.get("vote") or {}).get("added_guard") == ADDED_GUARD for job in state["jobs"].values())
+    if verdict == "incomplete":
+        disk(rdir / "state.json", {"status": "done"})
+        [prior] = pr_gather.prior_rows(home, {"since_run": run["run_id"], "project": run["project"]})
+        assert prior["verdict"] == "incomplete" and prior["id"] == "verify/01/C01"
 
 
 def test_late_baseline_slot_and_parked_child(tmp_path, fake_rafiki, monkeypatch):

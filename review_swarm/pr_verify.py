@@ -1441,7 +1441,7 @@ def canonical_task(rdir, claim, members, lenses, base, location):
     evidence.update(file=location(claim["file"]), member_evidence=members)
     checks = sorted({str(row.get(k) or "") for row in members for k in ("lens", "concern")})
     quality = "\n".join(f"{name}: {lenses[name].get('prompt') or ''}" for name in checks if name in lenses)
-    rules = ("Base comparison enabled. Use frozen base_tree/ and tree/; trace changed callers even if the "
+    rules = ("Base comparison enabled after head reachability is established. Trace changed callers even if the "
              "claimed file is unchanged. For new, moved or deleted code, find the deciding path in each tree."
              if base else "Base comparison disabled. Do not inspect base_tree/ or make a positive verdict.")
     return claim_prompt_tools(rdir, claim_render("task-pr-claim-verifier.md", claim=prompt_json(evidence),
@@ -1589,6 +1589,8 @@ class ClaimBallot:
                     "same_family": overlap, "verdict": None}
             if raw:
                 vote.update({k: raw[k] for k in ("verdict", "severity", "trigger", "base", "refutation", "checked")})
+                if "added_guard" in raw:
+                    vote["added_guard"] = raw["added_guard"]
             else:
                 vote["error"] = job.get("error") or "no eligible unused verifier"
             votes.append(vote)

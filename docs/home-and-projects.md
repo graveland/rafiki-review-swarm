@@ -115,16 +115,26 @@ stages and their presets are separate.
 | Key | Meaning | Lite default | Full default |
 | --- | --- | --- | --- |
 | `per_claim` | Positive integer, baseline vote slots per canonical claim | `1` | `2` |
-| `escalate` | Distinct severities (`S1`, `S2`, `S3`) that add slots based on the first valid vote's verified severity | `["S1"]` | `[]` |
+| `escalate` | Distinct severities (`S1`, `S2`, `S3`) that add slots when the first baseline vote is `introduced` or `incomplete` at one of these severities | `["S1"]` | `[]` |
 | `escalate_to` | Positive integer, target slot count on escalation | `2` | `2` |
 | `compare_base` | Read the frozen base as well as the frozen head | `true` | `true` |
 | `cross_family` | Prefer family separation when selecting claim ballots | `true` | `true` |
 
-With `compare_base: true`, the run needs `tree/` and `base_tree/`. A positive
-verdict needs evidence from both: `introduced` requires that the base does not
-reach the same consequence, and `pre-existing` needs base lines that behave the
-same way. Head-only mode (`compare_base: false`) cannot return either positive
-verdict. It can still refute a claim on head evidence or leave it unproven.
+With `compare_base: true`, the run needs `tree/` and `base_tree/`. The verifier
+checks head first. If a deciding head line prevents the consequence, the claim
+is `not-real` with that refutation, without consulting base. If head
+reachability is uncertain, the claim is `unproven`.
+
+Once the trigger is established on head, the verifier compares the same path
+on base. If base does not reach the consequence, the claim is `introduced`.
+If base reaches it too, the claim is `pre-existing` unless the change adds
+code on that path intended to prevent it and that code misses the case. This
+last verdict is `incomplete` and requires a separate `added_guard` vote field
+quoting the new head code and explaining what it misses, in addition to the
+trigger and base evidence. It is a gap in the change's intended safeguard, not
+a regression. It does not mean a vote was missing or the run did not complete.
+Head-only mode (`compare_base: false`) can only refute a claim on head evidence
+or leave it unproven.
 `verify_claims: true` also checks "checked: nothing" answers before merge so
 refutations are included as raw findings.
 
@@ -169,7 +179,13 @@ aborted from `lite-running` or `lite-failed`, even if no verify attempt exists.
 Any verify artifacts stay on disk for inspection, but do not make the run
 eligible for grading, reporting or comparison.
 
-The report headline counts only `introduced` claims of verified S1 or S2.
+The report lists introduced, incomplete, contested, pre-existing, unproven,
+and not-real claims in that order. The headline counts introduced and
+incomplete claims of verified S1 or S2 only; pre-existing claims are not
+charged to the PR. For claim runs, `compare-pr` measures precision and recall
+for both introduced and incomplete as PR-attributed findings, while exact
+classification distinguishes their labels. Old claim-v1 runs remain readable
+without `added_guard` on their votes.
 Raised severity is retained separately, and every raw occurrence (`R000001`,
 etc.) belongs to exactly one claim and appears in the appendix. Align using
 member evidence rather than location alone. In `grades.jsonl`, a claim's grade
@@ -208,6 +224,9 @@ One JSON object per line, one bug per object:
   build refuses a slug no gold line carries.
 - `grade`: `real`, `mixed`, `nit` or `wrong`. Recall counts `real` and `mixed`
   as real bugs.
+- `expected_verdict`: optional exact claim verdict (`introduced`, `incomplete`,
+  `pre-existing`, `not-real`, `unproven` or `contested`). For claim comparisons,
+  `real` and `mixed` default to introduced when this field is absent.
 - `description`: what the bug is.
 - `locations`: a list of `file:line` strings. A finding matches a gold bug when
   it is in the same file and within 30 lines of one of these.

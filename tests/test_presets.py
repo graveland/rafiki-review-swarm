@@ -64,7 +64,7 @@ def test_claim_seat_policy_and_prompt(filename, name, kind, model, prompt):
         "base_rules": "Comparison enabled.",
         "severity_rubric": "Severity rules go here.",
         "quality_rules": "Quality rules go here.",
-    }, {"claim", "verdict", "severity", "trigger", "base", "refutation", "checked"}),
+    }, {"claim", "verdict", "severity", "trigger", "base", "added_guard", "refutation", "checked"}),
 ])
 def test_claim_task_renders_exact_template_variables(prompt, fields, keys):
     template = (PROMPTS / prompt).read_text()
