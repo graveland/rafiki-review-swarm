@@ -1367,7 +1367,7 @@ def test_delta_inherits_canonical_claims_with_independent_dispositions(run_dir):
 def test_delta_rejects_unknown_or_corrupted_claim_attempt(run_dir, bad):
     _, attempt = claim_attempt(run_dir)
     if bad == "format":
-        (attempt / "state.json").write_text(json.dumps({"format": "claim-v2"}))
+        (attempt / "state.json").write_text(json.dumps({"format": "claim-future"}))
         match = "unknown verify format"
     else:
         vfile = attempt / "verdicts.jsonl"

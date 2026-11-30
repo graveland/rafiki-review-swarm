@@ -27,6 +27,7 @@ finding for is an instruction breach, not a free pass past every attack.
 from collections import Counter, defaultdict, deque
 from contextlib import suppress
 from pathlib import Path
+import itertools
 import json
 import os
 import re
@@ -1076,6 +1077,25 @@ def safe_read_path(root, path):
         return None
 
 
+def check_precondition_quotes(tree, vote):
+    """Check literal head excerpts without executing or interpreting source code."""
+    for condition in vote["preconditions"]:
+        path = safe_read_path(tree, condition["file"])
+        line = condition["line"] - 1
+        quote = condition["quote"].strip().splitlines()
+        try:
+            if path is None or not path.is_file():
+                raise ValueError("not a file inside the frozen head")
+            with path.open(encoding="utf-8") as fh:
+                excerpt = list(itertools.islice(fh, line, line + len(quote)))
+            quoted = "\n".join(part.strip() for part in quote)
+            actual = "\n".join(part.strip() for part in excerpt)
+            if len(excerpt) != len(quote) or quoted not in actual:
+                raise ValueError("quoted text does not match head at that line")
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"precondition {condition['file']}:{line + 1}: {exc}") from exc
+
+
 def claim_location_check(tree, row):
     path = safe_read_path(tree, row.get("file"))
     if path is None:
@@ -1314,6 +1334,7 @@ class ClaimJobs:
                 write_attempt_json(jdir / "response.json", result)
                 if job["kind"] == "vote":
                     pr_claims.validate_vote(job["claim"], result, compare_base=self.state["config"]["compare_base"])
+                    check_precondition_quotes(self.rdir / "tree", result)
             except ValueError as exc:
                 self.fail(key, "invalid-answer", str(exc))
             else:
@@ -1443,7 +1464,7 @@ def canonical_task(rdir, claim, members, lenses, base, location):
     quality = "\n".join(f"{name}: {lenses[name].get('prompt') or ''}" for name in checks if name in lenses)
     rules = ("Base comparison enabled after head reachability is established. Trace changed callers even if the "
              "claimed file is unchanged. For new, moved or deleted code, find the deciding path in each tree."
-             if base else "Base comparison disabled. Do not inspect base_tree/ or make a positive verdict.")
+             if base else "Base comparison disabled. Do not inspect base_tree/. Use unknown attribution for a real verdict.")
     return claim_prompt_tools(rdir, claim_render("task-pr-claim-verifier.md", claim=prompt_json(evidence),
                                         base_rules=rules, severity_rubric=run_text(rdir, "severity.md"),
                                         quality_rules=quality or "No matched lens rules.") + "\n\n" + _READ_ONLY)
@@ -1588,7 +1609,8 @@ class ClaimBallot:
             vote = {"claim": self.claim, "slot": slot["slot"], "seat": job.get("seat"), "family": family,
                     "same_family": overlap, "verdict": None}
             if raw:
-                vote.update({k: raw[k] for k in ("verdict", "severity", "trigger", "base", "refutation", "checked")})
+                vote.update({k: raw[k] for k in ("verdict", "severity", "trigger", "base", "refutation", "checked",
+                                                   "preconditions", "attribution")})
                 if "added_guard" in raw:
                     vote["added_guard"] = raw["added_guard"]
             else:
@@ -1605,7 +1627,8 @@ class ClaimBallot:
         fallback = any(s["family_fallback"] for s in self.slots)
         if fallback:
             self.driver.friction("same-family", f"{self.claim}: availability weakened family separation")
-        return dict(verdict=verdict, severity=severity, votes=votes,
+        attribution = pr_claims.aggregate_attribution(valid) if verdict == "real" else "unknown"
+        return dict(verdict=verdict, severity=severity, attribution=attribution, votes=votes,
                     same_family=any(v["same_family"] for v in votes), family_fallback=fallback)
 
 
@@ -1650,7 +1673,7 @@ def run_ballots(driver, canonical, rows, project, location, base, lenses, pool,
 @friction_stage("verify-pr")
 def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, parallel, timeout, check_stop,
                       packet_manifest=None):
-    """Run a fresh claim-v1 attempt under the caller's lock."""
+    """Run a fresh claim-v2 attempt under the caller's lock."""
     if tier not in ("full", "lite") or type(parallel) is not int or parallel <= 0:
         raise Fail("claim verification requires a full or lite tier and positive parallelism")
     prd = pr_review.read_json(rdir / "project" / "pr.json", "pr config")

@@ -6,7 +6,7 @@ run.json, the packet manifest's seat policy, the children's child.json) and
 writes one markdown file to a path the operator names. It never writes into the
 run directory, because a run is never edited after it finishes.
 
-A claim-v1 report shows one entry per canonical claim, with its original
+A canonical-claim report shows one entry per canonical claim, with its original
 occurrences in an appendix. Bucket reports show confirmed, contested and
 incomplete issues; refuted ones are only shown for lite. Bucket members are selected by
 their OWN verdict, never by their bucket's, and rendered with their own votes:
@@ -28,6 +28,7 @@ child.json either: it comes from packet/manifest.json, the seat policy the run
 was built against, so no kind is decided in this module.
 """
 
+from collections import Counter
 import html
 import json
 import os
@@ -673,7 +674,7 @@ def write_report(rdir: Path, out: Path) -> Path:
     analysis.require_complete_lite(rdir, vstate)
     if "format" not in vstate:
         lines = legacy_report(rdir, run, vdir, vstate)
-    elif vstate["format"] == pr_claims.FORMAT:
+    elif vstate["format"] in pr_claims.FORMATS:
         lines = claim_report(rdir, run, vdir, vstate)
     else:
         raise Fail(f"{state_path}: unknown verify format {vstate['format']!r}")
@@ -762,6 +763,14 @@ def claim_vote_lines(votes):
         tier = report_text(vote.get("severity") or "not reported")
         overlap = "; same-family" if vote.get("same_family") is True else ""
         lines.append(f"- Vote {number}, {seat} (family: {family}{overlap}): {verdict}; severity: {tier}")
+        if vote.get("attribution"):
+            lines.append(f"  - Attribution: {report_text(vote['attribution'])}")
+        for condition in vote.get("preconditions") or []:
+            if isinstance(condition, dict):
+                evidence = (f"{condition.get('condition')} ({condition.get('source')}, "
+                            f"{condition.get('file')}:{condition.get('line')}): "
+                            f"{condition.get('quote')} | {condition.get('explanation')}")
+                lines.append(f"  - Production prerequisite: {report_text(evidence)}")
         for key, label in (("trigger", "Head / trigger"), ("base", "Base"),
                            ("added_guard", "Added safeguard / missed case"),
                            ("refutation", "Refutation"), ("error", "Error")):
@@ -799,7 +808,7 @@ def claim_details(row, raw_by_id):
             f"- Members: {', '.join(row['members'])}"]
 
 
-def canonical_claim_block(row, raw_by_id, ballot):
+def canonical_claim_block(row, raw_by_id, ballot, *, heading="###"):
     title = report_text(row["title"])
     claim_id = row["id"]
     votes = row["votes"]
@@ -809,7 +818,12 @@ def canonical_claim_block(row, raw_by_id, ballot):
         evidence = report_text(refutation) if refutation else "Refuting line not recorded"
         return [f"- `{claim_id}` {title}: {evidence} (details in appendix)"]
 
-    lines = [f"### {claim_id}: {title}", "", f"- Verified severity: {row['severity']}"]
+    lines = [f"{heading} {claim_id}: {title}", "", f"- Verified severity: {row['severity']}"]
+    if row["verdict"] == "real":
+        lines.append(f"- Attribution: {row['attribution']}")
+        choices = {v.get("attribution") for v in votes if isinstance(v, dict) and v.get("verdict") == "real"}
+        if len(choices) > 1:
+            lines.append(f"- Attribution differs across votes: {', '.join(sorted(choices))}.")
     if row["severity"] != row["raised_severity"]:
         lines.append(f"- Raised severity: {row['raised_severity']}")
     lines += claim_details(row, raw_by_id)
@@ -904,32 +918,57 @@ def claim_report(rdir, run, vdir, vstate):
     seats = vstate.get("seats") or {}
     ballots = vstate.get("ballots") or {}
     mode = str(run.get("mode") or "")
-    by_verdict = {verdict: [] for verdict, _ in CLAIM_SECTIONS}
+    v2 = vstate["format"] == pr_claims.FORMAT
+    sections = (("real", "Real"), ("contested", "Contested"), ("unproven", "Unproven"),
+                ("not-real", "Not real")) if v2 else CLAIM_SECTIONS
+    by_verdict = {verdict: [] for verdict, _ in sections}
     for row in sorted(rows, key=lambda r: (severity_rank(r["severity"]), r["file"], r["line"],
                                            pr_claims._claim_order(r), r["id"])):
         by_verdict[row["verdict"]].append(row)
-    high = sum(row["severity"] in ("S1", "S2")
-               for verdict in pr_claims.PR_VERDICTS for row in by_verdict[verdict])
+    if v2:
+        high = [r for r in by_verdict["real"] if r["severity"] in ("S1", "S2")]
+        split = Counter(r["attribution"] for r in high)
+        mix = ", ".join(f"{split[a]} {a}" for a in pr_claims.ATTRIBUTIONS)
+        headline = f"**{plural(len(high), 'real S1+S2 claim', 'real S1+S2 claims')}** ({mix})."
+        source_note = "Forked reviewers share one source (`lite-fork`). Attribution is advisory."
+    else:
+        high = sum(r["severity"] in ("S1", "S2") for v in pr_claims.PR_VERDICTS for r in by_verdict[v])
+        headline = f"**{plural(high, 'S1+S2 claim', 'S1+S2 claims')} against the PR (introduced or incomplete)**."
+        source_note = "Forked reviewers share one source (`lite-fork`). Pre-existing claims are not charged to the PR."
     lines = [f"# Review: {report_text(project_name(run))} {report_text(mode)} {report_text(target_label(run))}",
              "", f"Run {report_text(run.get('run_id') or rdir.name)}, "
-             f"review/{radir.name if radir else '?'} and verify/{vdir.name}.", "",
-             f"**{plural(high, 'S1+S2 claim', 'S1+S2 claims')} against the PR (introduced or incomplete)**.", "",
-             "; ".join(f"{len(by_verdict[verdict])} {verdict}" for verdict, _ in CLAIM_SECTIONS) + ".", "",
-             "Forked reviewers share one source (`lite-fork`). Pre-existing claims are not charged to the PR.", ""]
-    for verdict, title in CLAIM_SECTIONS:
-        lines += [f"## {title}", ""]
-        for row in by_verdict[verdict]:
-            lines += canonical_claim_block(row, raw_by_id, ballots.get(row["id"], {}))
-        if not by_verdict[verdict]:
+             f"review/{radir.name if radir else '?'} and verify/{vdir.name}.", "", headline, "",
+             "; ".join(f"{len(by_verdict[verdict])} {verdict}" for verdict, _ in sections) + ".", "",
+             source_note, ""]
+    for verdict, title in sections:
+        group = by_verdict[verdict]
+        if v2 and verdict == "not-real":
+            lines += ["<details>", f"<summary>Not real ({len(group)})</summary>", ""]
+        else:
+            lines += [f"## {title}", ""]
+        if v2 and verdict == "real":
+            for severity in pr_claims.SEVERITIES[:3]:
+                for attribution in pr_claims.ATTRIBUTIONS:
+                    subset = [r for r in group if r["severity"] == severity and r["attribution"] == attribution]
+                    if subset:
+                        lines += [f"### {severity} / {attribution}", ""]
+                        for row in subset:
+                            lines += canonical_claim_block(row, raw_by_id, ballots.get(row["id"], {}), heading="####")
+        else:
+            for row in group:
+                lines += canonical_claim_block(row, raw_by_id, ballots.get(row["id"], {}))
+        if not group:
             lines += ["(none)", ""]
         elif verdict == "not-real":
             lines.append("")
+        if v2 and verdict == "not-real":
+            lines += ["</details>", ""]
     lines += checklist_diagnostics(radir, vdir)
     if mode == "design":
         lines += questions_section(read_jsonl(radir / "questions.jsonl", "questions") if radir else [])
     if mode == "delta":
         lines += prior_section(read_jsonl(radir / "prior.jsonl", "prior") if radir else [], display=report_text)
-    lines += claim_triage([row for verdict, _ in CLAIM_SECTIONS for row in by_verdict[verdict]], vdir.name)
+    lines += claim_triage([row for verdict, _ in sections for row in by_verdict[verdict]], vdir.name)
     lines += process_section(claim_friction(rdir, radir, vdir), display=report_text)
     review_manifest = radir / "manifest.json" if radir else None
     kinds = seat_kinds(rdir, review_manifest if review_manifest and review_manifest.exists() else None)

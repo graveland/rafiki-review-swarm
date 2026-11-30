@@ -62,7 +62,7 @@ checks, without a second stage or any gather fork for verification. Design and
 non-opted-in PRs use the legacy consolidator. Its child grant is `--parallel` (default 6) plus the panel size plus one. Read its report's
 "Raised by" line before leaning on agreement: forked seats share one gatherer's
 reading, so their agreement is not independent corroboration. For claim mode,
-lead with verified introduced and incomplete S1+S2 claims, not raised severity.
+lead with verified real S1+S2 claims and their attribution split, not raised severity.
 A claim-mode `incomplete` verdict is a gap in an added safeguard, not a missing
 vote; `unproven` is not a refutation. Use `verify/NN/C01` for claim triage with `pr dispose`; it records no
 calibration grade. See the project's PR verification policy for grade keys.

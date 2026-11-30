@@ -531,7 +531,7 @@ def prior_rows(home, run):
     if not isinstance(state, dict):
         raise Fail(f"{state_path}: expected an object")
     if "format" in state:
-        if state["format"] != pr_claims.FORMAT:
+        if state["format"] not in pr_claims.FORMATS:
             raise Fail(f"{state_path}: unknown verify format {state['format']!r}")
         try:
             claims, _ = pr_claims.load_claim_rows(vfile.parent)
@@ -540,7 +540,7 @@ def prior_rows(home, run):
         attempt = vfile.parent.relative_to(sdir).as_posix()
         rows = []
         for row in claims:
-            if row["verdict"] in (*pr_claims.PR_VERDICTS, "contested"):
+            if row["verdict"] in (*pr_claims.PR_VERDICTS, "real", "contested"):
                 issue = f"{attempt}/{row['id']}"
                 rows.append({"id": issue, **{k: row[k] for k in ("title", "file", "line", "verdict")},
                              "claim": f"Mechanism: {row['mechanism']}\nConsequence: {row['consequence']}",
@@ -881,7 +881,7 @@ def build_packet(rk, home, rdir, *, lens_generic, model=None):
 
 def estimate(rk, rdir, manifest):
     """What the packet costs per seat kind, and whether it fits. Legacy fundi
-    costs use the seat caps; claim-v1 costs are scenarios rather than bounds
+    costs use the seat caps; claim verification costs are scenarios rather than bounds
     because there is no known claim count. Claude-kind seats report input volume.
     A fundi seat whose preset sets no max_cost is uncapped, not free: it is left
     out of the sum and named in `uncapped`, and the bound is null, because a
@@ -961,7 +961,7 @@ def estimate(rk, rdir, manifest):
             base_check = "disabled"
         else:
             base_check = "enabled" if manifest.get("base") and (rdir / "base_tree").is_dir() else "missing-base"
-        # Escalation requires a first introduced or incomplete vote of a configured severity.
+        # Escalation requires a first real vote of a configured severity.
         escalated = max(baseline, cfg["escalate_to"]) if cfg["escalate"] and base_check == "enabled" else baseline
         verifiers = list(dict.fromkeys(pjson["verifiers"][seat] for seat in sorted(pjson["verifiers"])))
 

@@ -120,7 +120,7 @@ def test_claim_grade_is_attempt_scoped_and_preserves_human_annotations(tmp_path)
     assert first[old["issue"]] == old and first[other["issue"]] == other
     assert first["verify/02/C01"]["grade"] == ""
     assert first["verify/02/C01"]["gold_grade"] == "real"
-    assert first["verify/02/C01"]["gold_expected_verdict"] == "introduced"
+    assert first["verify/02/C01"]["gold_expected_verdict"] == "real"
     assert "expected_verdict" not in first["verify/02/C01"]
     assert first["verify/02/C01"]["actual_verdict"] == "unproven"
     assert first["verify/02/C02"]["actual_verdict"] == "not-real"

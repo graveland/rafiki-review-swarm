@@ -77,7 +77,7 @@ def gold_match(cluster, gold, window=30):
     return e1 if best >= 3 and best >= 2 * max(second, 1) else None
 
 
-def grade(home, args):
+def grade(home, args, *, reachability=True):
     """One grading sheet across attempts, keyed by claim or legacy audit bucket."""
     rdir, run = home.load_run(args.run)
     selected = list(dict.fromkeys(nn.strip() for nn in args.verify.split(",")))
@@ -87,10 +87,11 @@ def grade(home, args):
     states = {nn: verify_attempt_state(rdir / "verify" / nn) for nn in selected}
     for state in states.values():
         require_complete_lite(rdir, state)
-    if any(st.get("format") == pr_claims.FORMAT for st in states.values()):
-        if not all(st.get("format") == pr_claims.FORMAT for st in states.values()):
-            raise Fail("grade claim-v1 and legacy attempts separately")
-        return grade_claims(home, rdir, run, selected)
+    if any(st.get("format") in pr_claims.FORMATS for st in states.values()):
+        if not all(st.get("format") in pr_claims.FORMATS for st in states.values()):
+            raise Fail("grade canonical claim and legacy attempts separately")
+        return grade_claims(home, rdir, run, selected,
+                            reachability=reachability or any(st["format"] == pr_claims.FORMAT for st in states.values()))
     vds = verify_dirs(rdir, args.verify)
     clusters = {}
     for vd in vds:
@@ -317,7 +318,8 @@ def compare(rk, home, args):
 # here; `nit` and `wrong` are not.
 REAL_GRADES = ("real", "mixed")
 CLAIM_GRADES = (*REAL_GRADES, "nit", "wrong")
-CLAIM_VERDICTS = (*pr_claims.VOTE_VERDICTS, "contested")
+LEGACY_CLAIM_VERDICTS = (*pr_claims.LEGACY_VOTE_VERDICTS, "contested")
+CLAIM_VERDICTS = (*LEGACY_CLAIM_VERDICTS, "real")
 
 # The member verdicts that show an issue. A refuted or incomplete issue was not
 # shown, so it cannot match a gold bug: counting it would credit the run with a
@@ -448,7 +450,7 @@ def verify_attempt_state(vdir):
         if (vdir / "merge.json").exists():
             raise Fail(f"{path}: merge.json requires a verify format marker")
         return state
-    if state["format"] != pr_claims.FORMAT:
+    if state["format"] not in pr_claims.FORMATS:
         raise Fail(f"{path}: unknown verify format {state['format']!r}")
     review = state.get("review")
     if (not isinstance(review, str) or not review.isdecimal()
@@ -457,13 +459,13 @@ def verify_attempt_state(vdir):
             or not isinstance(state.get("config"), dict)
             or not isinstance(state.get("seats"), dict)
             or any(not isinstance(seat, dict) for seat in state["seats"].values())):
-        raise Fail(f"{path}: invalid claim-v1 verify state")
+        raise Fail(f"{path}: invalid claim verify state")
     return state
 
 
-def claim_rows(vdir):
+def claim_rows(vdir, *, reachability=False):
     try:
-        return pr_claims.load_claim_rows(vdir)
+        return pr_claims.load_claim_rows(vdir, reachability=reachability)
     except ValueError as e:
         raise Fail(str(e)) from e
 
@@ -480,11 +482,11 @@ def latest_attempt(rdir):
     return None
 
 
-def read_verify_attempt(vdir, state=None):
+def read_verify_attempt(vdir, state=None, *, reachability=False):
     if state is None:
         state = verify_attempt_state(vdir)
-    if state.get("format") == pr_claims.FORMAT:
-        rows, raw = claim_rows(vdir)
+    if state.get("format") in pr_claims.FORMATS:
+        rows, raw = claim_rows(vdir, reachability=reachability)
         return state, rows, raw
     path = vdir / "verdicts.jsonl"
     rows = read_object_rows(path)
@@ -492,7 +494,7 @@ def read_verify_attempt(vdir, state=None):
         if not isinstance(row.get("members"), list):
             raise Fail(f"{path}: a verdict row must have a members list")
         if "format" in row or any(not isinstance(member, dict) for member in row["members"]):
-            raise Fail(f"{path}: marked verdict or non-object member without a claim-v1 verify state")
+            raise Fail(f"{path}: marked verdict or non-object member without a claim verify state")
     return state, rows, {}
 
 
@@ -783,6 +785,10 @@ def expected_verdict(entry):
     return "introduced" if entry.get("grade") in REAL_GRADES else None
 
 
+def expected_reachability(entry):
+    return entry.get("expected_reachability", pr_claims.reachability_verdict(expected_verdict(entry)))
+
+
 def project_gold(home, rdir, run, *, require_slug=False):
     name = (run.get("project") or {}).get("name") if isinstance(run.get("project"), dict) else None
     if not name:
@@ -793,6 +799,10 @@ def project_gold(home, rdir, run, *, require_slug=False):
     entries = [e for e in entries if "base" not in e or (e["base"] and base.startswith(str(e["base"])))]
     allowed = CLAIM_VERDICTS
     for e in entries:
+        if ("expected_reachability" in e and e["expected_reachability"] not in ("real", "not-real")
+                or "test_established" in e and type(e["test_established"]) is not bool
+                or e.get("test_established") is True and expected_reachability(e) not in ("real", "not-real")):
+            raise Fail(f"{pdir / 'gold'}: case {e.get('case') or e.get('bug')!r}: invalid test-established reachability label")
         if require_slug and (not isinstance(e.get("bug"), str) or not e["bug"].strip()):
             raise Fail(f"{pdir / 'gold'}: case {e.get('case')!r} needs a nonempty bug slug")
         if "expected_verdict" in e and e["expected_verdict"] not in allowed:
@@ -852,7 +862,8 @@ def propose_alignment(verdicts, raw, gold):
     return by_slug, out
 
 
-def resolve_alignment(proposal, record, expected_by_slug, positives, legacy_negatives, human_rejection):
+def resolve_alignment(proposal, record, expected_by_slug, positives, legacy_negatives, human_rejection,
+                      positive_verdicts=pr_claims.PR_VERDICTS):
     """Resolve strong evidence only. A human bug must name current-revision gold."""
     exact = proposal["exact"]
     strong = set(exact)
@@ -886,24 +897,27 @@ def resolve_alignment(proposal, record, expected_by_slug, positives, legacy_nega
         reason = f"alignment rejected by human {human_rejection}"
         issue = f"{issue}; {reason}" if invalid_human else reason
     nonpositive_gold = bool(hits & legacy_negatives) or any(
-        expected is not None and expected not in pr_claims.PR_VERDICTS
+        expected is not None and expected not in positive_verdicts
         for candidate in hits for expected in expected_by_slug[candidate])
     return {**proposal, "bug": None if issue else slug,
             "reviewed_bug": human, "ambiguous": bool(issue) and not rejected,
             "rejected": rejected, "alignment_issue": issue}, nonpositive_gold
 
 
-def claim_comparison(attempt, verdicts, raw, gold, records):
+def claim_comparison(attempt, verdicts, raw, gold, records, *, reachability=False, format=None):
+    positive_verdicts = ("real",) if reachability else pr_claims.PR_VERDICTS
+    label = expected_reachability if reachability else expected_verdict
+    vocabulary = (*pr_claims.VOTE_VERDICTS, "contested") if reachability else LEGACY_CLAIM_VERDICTS
     by_slug, proposals = propose_alignment(verdicts, raw, gold)
-    expected_by_slug = {slug: {expected_verdict(e) for e in entries} for slug, entries in by_slug.items()}
+    expected_by_slug = {slug: {label(e) for e in entries} for slug, entries in by_slug.items()}
     positives = {slug for slug, expected in expected_by_slug.items()
-                 if len(expected) == 1 and expected.issubset(pr_claims.PR_VERDICTS)}
+                 if len(expected) == 1 and expected.issubset(positive_verdicts)}
     legacy_negatives = {slug for slug, entries in by_slug.items() if any(
-        "expected_verdict" not in e and e.get("grade") in ("wrong", "nit") for e in entries)}
-    counts = dict.fromkeys(CLAIM_VERDICTS, 0)
+        "expected_verdict" not in e and "expected_reachability" not in e and e.get("grade") in ("wrong", "nit") for e in entries)}
+    counts = dict.fromkeys(vocabulary, 0)
     matched, detected = set(), set()
     numerator = 0
-    evidence = dict.fromkeys(pr_claims.PR_VERDICTS, 0)
+    evidence = dict.fromkeys(positive_verdicts, 0)
     for claim in verdicts:
         cid, actual = claim["id"], claim["verdict"]
         counts[actual] += 1
@@ -913,18 +927,21 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
         if seeded_claim_record(record):
             record = {}
         human_grade = record.get("grade")
+        expected = record.get("expected_verdict")
+        if reachability:
+            expected = pr_claims.reachability_verdict(expected)
         human_rejection = None
         if human_grade in ("nit", "wrong"):
             human_rejection = "grade"
-        elif record.get("expected_verdict") not in (None, "", *pr_claims.PR_VERDICTS):
+        elif expected not in (None, "", *positive_verdicts):
             human_rejection = "expected verdict"
         proposal, nonpositive_gold = resolve_alignment(
-            proposals[cid], record, expected_by_slug, positives, legacy_negatives, human_rejection)
+            proposals[cid], record, expected_by_slug, positives, legacy_negatives, human_rejection, positive_verdicts)
         proposals[cid] = proposal
         slug = proposal["bug"]
         if slug:
             matched.add(slug)
-        if actual not in pr_claims.PR_VERDICTS:
+        if actual not in positive_verdicts:
             continue
         has_grade_or_match = bool(slug or human_rejection or human_grade in REAL_GRADES)
         evidence[actual] += has_grade_or_match
@@ -948,21 +965,28 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
         reviewed_missing = records.get(key, {}).get("alignment_review") == "missing"
         ambiguous = any(proposals[cid]["ambiguous"] for cid in strong) or (reviewed_missing and bool(hits))
         observed = sorted({c["verdict"] for c in hits})
+        missing_ballots = [c["id"] for c in hits if not c["votes"] or any(
+            not isinstance(v, dict) or v.get("verdict") is None for v in c["votes"])] if reachability else []
         classification.append({"case": e.get("case") or slug, "bug": slug, "stratum": e.get("stratum"),
-                               "expected": expected_verdict(e), "observed": observed,
+                               "expected": label(e), "observed": observed,
+                               **({"test_established": e.get("test_established") is True,
+                                   "discovered": bool(hits) and not ambiguous,
+                                   "claims_with_missing_ballots": missing_ballots,
+                                   "observed_attribution": {c["id"]: c.get("attribution", "unknown") for c in hits}}
+                                  if reachability else {}),
                                "claim_ids": [c["id"] for c in hits], "suggestions": suggestions,
                                "observed_by_claim": {c["id"]: c["verdict"] for c in hits},
                                "reviewed_missing": reviewed_missing,
                                "status": "ambiguous" if ambiguous else "split" if len(hits) > 1 else
                                "matched" if hits else "missing" if reviewed_missing or not verdicts else "unaligned"})
-    m = sum(counts[v] for v in pr_claims.PR_VERDICTS)
+    m = sum(counts[v] for v in positive_verdicts)
     expected_cases = [c for c in classification if c["expected"] is not None]
     measured_cases = [c for c in expected_cases if c["status"] not in ("unaligned", "ambiguous")]
     correct = sum(c["observed"] == [c["expected"]] for c in measured_cases)
     measured_positives = {c["bug"] for c in measured_cases} & positives
     # A complete empty artifact proves absence. On nonempty attempts, only an
     # explicit review can establish a miss when a case has no strong alignment.
-    return {"format": pr_claims.FORMAT, "verdict_counts": counts, "raw_rows": len(raw),
+    result = {"format": format or (pr_claims.FORMAT if reachability else pr_claims.LEGACY_FORMAT), "verdict_counts": counts, "raw_rows": len(raw),
             "distinct_claims": len(verdicts), "gold_entries": len(gold), "gold_real": len(positives),
             "gold_matched": sorted(matched), "gold_detected": sorted(detected),
             "recall": round(len(detected) / len(positives), 4) if positives and measured_positives == positives
@@ -970,8 +994,8 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
             "gold_positives_measured": len(measured_positives),
             "precision": round(numerator / m, 4) if any(evidence.values()) else None,
             "precision_numerator": numerator, "precision_denominator": m,
-            **{f"{v}_with_grade_or_exact_gold": evidence[v] for v in pr_claims.PR_VERDICTS},
-            **{f"{v}_without_grade_or_exact_gold": counts[v] - evidence[v] for v in pr_claims.PR_VERDICTS},
+            **{f"{v}_with_grade_or_exact_gold": evidence[v] for v in positive_verdicts},
+            **{f"{v}_without_grade_or_exact_gold": counts[v] - evidence[v] for v in positive_verdicts},
             "classification": classification, "classification_correct": correct if measured_cases else None,
             "classification_cases_measured": len(measured_cases),
             "classification_basis": "exact verdict labels on exact member or human-reviewed alignments; "
@@ -981,16 +1005,37 @@ def claim_comparison(attempt, verdicts, raw, gold, records):
             "alignment_suggestions": proposals}
 
 
-def grade_claims(home, rdir, run, attempts):
+    if reachability:
+        tested = [c for c in classification if c["test_established"]]
+        raised = [c for c in tested if c["discovered"]]
+        measured = [c for c in raised if not c["claims_with_missing_ballots"]]
+        for c in tested:
+            acceptable = {c["expected"]} | ({"unproven"} if c["expected"] == "not-real" else set())
+            c["classification_pass"] = (set(c["observed"]) <= acceptable
+                                        if c["discovered"] and not c["claims_with_missing_ballots"] else None)
+        passed = sum(c["classification_pass"] is True for c in measured)
+        result.update(
+            verdict_semantics="reachability", test_established_cases=len(tested),
+            discovered_test_established_cases=len(raised),
+            discovery_recall=round(len(raised) / len(tested), 4) if tested else None,
+            classification_cases_measured=len(measured), classification_correct=passed if measured else None,
+            classification_accuracy=round(passed / len(measured), 4) if measured else None,
+            classification_basis="test-established cases with resolved discovery and complete ballots only; "
+                                 "unproven is acceptable for not-real",
+            real_attribution_counts={a: sum(c["verdict"] == "real" and c.get("attribution") == a
+                                            for c in verdicts) for a in pr_claims.ATTRIBUTIONS})
+    return result
+
+
+def grade_claims(home, rdir, run, attempts, *, reachability=True):
     _, gold = project_gold(home, rdir, run, require_slug=True)
     records = {g["issue"]: g for g in sheet_records(rdir, validate_claim_annotations=True)}
     lines = [f"# Grading sheet: run {run['run_id']}, verify {','.join(attempts)}", "",
              'Grade each claim once: set "grade" to real | nit | wrong | mixed in grades.jsonl.',
              'Dispositions are for triage only; "disagree" does not set a grade or change metrics.',
-             'Introduced and incomplete both count toward precision and recall; exact classification '
-             'still distinguishes them. A human "wrong" or "nit", or an explicit "expected_verdict" '
-             'other than introduced or incomplete, denies positive credit and rejects only positive '
-             'gold alignments. Negative and pre-existing matches still record the actual verdict.',
+             *(('Grade head reachability; attribution is advisory. Test-established labels govern classification, '
+                'and undiscovered cases affect discovery reporting only.',) if reachability else
+               ('Introduced and incomplete count toward historical attribution precision and recall.',)),
              '"Real" or "mixed" can count for precision without an alignment, but an exact or reviewed '
              'negative gold hit blocks that credit even in an overmerge. Nearby suggestions do not count as hits.',
              "Gold fields and alignment suggestions are proposals, not editable human judgments.",
@@ -1000,15 +1045,16 @@ def grade_claims(home, rdir, run, attempts):
              'To record a reviewed miss, check all claims and set "alignment_review" to "missing" on that '
              'attempt\'s gold case record. Leave it blank if unreviewed, even after rejecting a claim alignment. '
              'Conflicting strong matches remain ambiguous. Recall is by bug slug, not by case.', ""]
+    label = expected_reachability if reachability else expected_verdict
     for attempt in attempts:
-        verdicts, raw = claim_rows(rdir / "verify" / attempt)
+        verdicts, raw = claim_rows(rdir / "verify" / attempt, reachability=reachability)
         by_slug, proposed = propose_alignment(verdicts, raw, gold)
         for claim in verdicts:
             cid = claim["id"]
             key = claim_key(attempt, cid)
             hit = proposed[cid]
             entries = by_slug.get(hit["bug"], [])
-            expected = {expected_verdict(e) for e in entries}
+            expected = {label(e) for e in entries}
             expected = next(iter(expected)) if len(expected) == 1 else None
             previous = records.get(key, {})
             rec = {"issue": key, "grade": "", "note": ""}
@@ -1020,13 +1066,20 @@ def grade_claims(home, rdir, run, attempts):
                         "gold_bug": hit["bug"], "gold_grade": entries[0].get("grade") if entries else None,
                         "gold_cases": [e.get("case") or e["bug"] for e in entries], "alignment": hit,
                         "title": claim["title"], "members": claim["members"], "fallback": claim["fallback"]})
+            if reachability:
+                rec.update(actual_attribution=claim.get("attribution", "unknown"))
             records[key] = rec
             seeded = " (unconfirmed gold seed)" if seeded_claim_record(rec) else ""
+            target = rec.get("expected_verdict") or expected
+            if reachability:
+                target = pr_claims.reachability_verdict(target)
             lines += [f"## {key}  grade: {rec['grade'] or '___'}{seeded}",
-                      f"- {claim['verdict']} / expected {rec.get('expected_verdict') or expected or '?'}: {claim['title']}",
+                      f"- {claim['verdict']} / expected {target or '?'}: {claim['title']}",
                       f"- Mechanism: {claim['mechanism']}",
                       f"- Consequence: {claim['consequence']}",
                       f"- Proposed member matches: {json.dumps(hit, sort_keys=True)}"]
+            if reachability:
+                lines.append(f"- Attribution (advisory): {rec['actual_attribution']}")
             lines.append("- Members:")
             for rid in claim["members"]:
                 member = raw[rid]
@@ -1039,7 +1092,9 @@ def grade_claims(home, rdir, run, attempts):
         for entry in gold:
             key = gold_case_key(attempt, entry)
             rec = {"issue": key, "alignment_review": "", **records.get(key, {})}
-            rec.update(gold_bug=entry["bug"], gold_expected_verdict=expected_verdict(entry))
+            rec.update(gold_bug=entry["bug"], gold_expected_verdict=label(entry))
+            if reachability:
+                rec["test_established"] = entry.get("test_established") is True
             records[key] = rec
             titles = "; ".join(entry.get("titles") or []) or "(none)"
             locations = ", ".join(entry.get("locations") or []) or "(none)"
@@ -1081,7 +1136,7 @@ def require_complete_lite(rdir, vst=None):
                    "lite is incomplete, and any verify artifacts are retained for inspection")
 
 
-def compare_pr(home, runs) -> list[dict]:
+def compare_pr(home, runs, *, reachability=True) -> list[dict]:
     """One row per PR run, sorted by run id: the configuration it ran under, its
     recall and precision against the project's gold set, what it cost and what
     friction it recorded.
@@ -1094,11 +1149,9 @@ def compare_pr(home, runs) -> list[dict]:
     was confirmed. Both count a member of a bucket, never only the bucket's
     representative: a bucket can hold several distinct issues.
 
-    Claim runs measure precision and recall for introduced and incomplete claims. Human grades, not triage
-    dispositions, can override precision and reject alignments. Recall and exact
-    verdict classification require strong alignment or a measured miss (an
-    empty attempt or a human-reviewed missing case). Classification compares
-    exact verdict labels, not the acceptance gate's allowed alternatives.
+    Claim runs measure precision and recall for reachable head claims. Human grades can override
+    precision and reject alignments. Discovery and classification for test-established cases use resolved
+    alignment, and undiscovered cases do not count as classification misses.
     Evidence counts describe partial comparisons when ratios are unavailable.
     An incomplete lite run is refused, not returned as a metrics row.
     """
@@ -1110,11 +1163,13 @@ def compare_pr(home, runs) -> list[dict]:
         attempt = vdir.name if vdir is not None else None
         vst = verify_attempt_state(vdir) if vdir is not None else {}
         require_complete_lite(rdir, vst)
-        _, vrows, raw = read_verify_attempt(vdir, vst) if vdir is not None else ({}, [], {})
+        use_reachability = reachability or vst.get("format") == pr_claims.FORMAT
+        _, vrows, raw = (read_verify_attempt(vdir, vst, reachability=use_reachability)
+                         if vdir is not None else ({}, [], {}))
         manifest = read_json_or_none(rdir / "packet" / "manifest.json", "the packet manifest")
         chain = graded_chain(rdir, attempt)
         friction, friction_untagged = friction_count(rdir, chain)
-        is_claim = vst.get("format") == pr_claims.FORMAT
+        is_claim = vst.get("format") in pr_claims.FORMATS
         name, gold = project_gold(home, rdir, run, require_slug=is_claim)
         spend = run_spend(rdir, manifest, chain, vst if is_claim else None)
         shared = {"run": run_id, "project": name, "mode": run.get("mode"),
@@ -1124,7 +1179,8 @@ def compare_pr(home, runs) -> list[dict]:
         if is_claim:
             records = {g["issue"]: g for g in sheet_records(rdir, validate_claim_annotations=True)}
             rows.append({**shared, "config": config_label(manifest or {}, vst),
-                         **claim_comparison(attempt, vrows, raw, gold, records)})
+                         **claim_comparison(attempt, vrows, raw, gold, records,
+                                            reachability=use_reachability, format=vst["format"])})
             continue
         positive_gold = [e for e in gold if "expected_verdict" not in e
                          or expected_verdict(e) in pr_claims.PR_VERDICTS]

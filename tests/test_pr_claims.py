@@ -218,7 +218,7 @@ def test_missing_vote_fields_do_not_uphold(field):
     raw = vote()
     del raw[field]
     with pytest.raises(ValueError, match=field):
-        pc.validate_vote("C01", raw, compare_base=True)
+        pc.validate_vote("C01", raw, compare_base=True, format=pc.LEGACY_FORMAT)
 
 
 @pytest.mark.parametrize("fields,reason", [
@@ -232,48 +232,48 @@ def test_missing_vote_fields_do_not_uphold(field):
 ])
 def test_invalid_votes_do_not_uphold(fields, reason):
     with pytest.raises(ValueError, match=reason):
-        pc.validate_vote("C01", vote(**fields), compare_base=True)
+        pc.validate_vote("C01", vote(**fields), compare_base=True, format=pc.LEGACY_FORMAT)
 
 
 def test_legacy_vote_key_does_not_substitute_for_claim():
     raw = vote(claim_id="C01")
     del raw["claim"]
     with pytest.raises(ValueError, match="claim must match"):
-        pc.validate_vote("C01", raw, compare_base=True)
+        pc.validate_vote("C01", raw, compare_base=True, format=pc.LEGACY_FORMAT)
 
 
 @pytest.mark.parametrize("severity", ["S2", "S3", "none"])
 def test_pre_existing_vote_accepts_non_s1_severity(severity):
     raw = vote(verdict="pre-existing", severity=severity)
-    assert pc.validate_vote("C01", raw, compare_base=True) == raw
+    assert pc.validate_vote("C01", raw, compare_base=True, format=pc.LEGACY_FORMAT) == raw
 
 
 @pytest.mark.parametrize("verdict", ["introduced", "incomplete", "pre-existing"])
 def test_no_positive_verdict_without_comparison(verdict):
     with pytest.raises(ValueError, match="compare_base"):
-        pc.validate_vote("C01", vote(verdict=verdict, severity="S2"), compare_base=False)
+        pc.validate_vote("C01", vote(verdict=verdict, severity="S2"), compare_base=False, format=pc.LEGACY_FORMAT)
 
 
 def test_incomplete_vote_requires_base_trigger_and_separate_guard_evidence():
     raw = vote(verdict="incomplete", severity="S2",
                added_guard="tree/a.py:7 `if blocked:` skips requests without a key")
-    assert pc.validate_vote("C01", raw, compare_base=True) == raw
+    assert pc.validate_vote("C01", raw, compare_base=True, format=pc.LEGACY_FORMAT) == raw
     for key, value in [("base", ""), ("trigger", " "), ("added_guard", "\t"),
                        ("added_guard", []), ("severity", "none")]:
         with pytest.raises(ValueError, match=key):
-            pc.validate_vote("C01", dict(raw, **{key: value}), compare_base=True)
+            pc.validate_vote("C01", dict(raw, **{key: value}), compare_base=True, format=pc.LEGACY_FORMAT)
     del raw["added_guard"]
     with pytest.raises(ValueError, match="added_guard"):
-        pc.validate_vote("C01", raw, compare_base=True)
+        pc.validate_vote("C01", raw, compare_base=True, format=pc.LEGACY_FORMAT)
 
 
 def test_vote_validation_accepts_only_evidence_presence_contract():
     for raw in (vote(),
                 vote(verdict="not-real", refutation="not reachable", checked=[], base="", trigger=""),
                 vote(verdict="unproven", checked=[], base="", trigger="")):
-        assert pc.validate_vote("C01", raw, compare_base=True) == raw
+        assert pc.validate_vote("C01", raw, compare_base=True, format=pc.LEGACY_FORMAT) == raw
         if raw["verdict"] in ("not-real", "unproven"):
-            assert pc.validate_vote("C01", raw, compare_base=False) == raw
+            assert pc.validate_vote("C01", raw, compare_base=False, format=pc.LEGACY_FORMAT) == raw
 
 
 @pytest.mark.parametrize("first", [None, vote(severity="S2"), vote(severity="S3"),
@@ -285,9 +285,9 @@ def test_no_escalation_for_other_first_slot_outcomes(first):
 
 
 def test_escalation_total_never_decreases_baseline():
-    assert pc.required_votes(pc.verify_config({"verify": {}}, "lite", "pr"), vote()) == 2
-    assert pc.required_votes(pc.verify_config({"verify": {}}, "full", "pr"), vote()) == 2
-    assert pc.required_votes({"per_claim": 4, "escalate_to": 2, "escalate": ["S1"]}, vote()) == 4
+    assert pc.required_votes(pc.verify_config({"verify": {}}, "lite", "pr"), vote(verdict="real")) == 2
+    assert pc.required_votes(pc.verify_config({"verify": {}}, "full", "pr"), vote(verdict="real")) == 2
+    assert pc.required_votes({"per_claim": 4, "escalate_to": 2, "escalate": ["S1"]}, vote(verdict="real")) == 4
 
 
 @pytest.mark.parametrize("votes,required,expected", [
@@ -323,7 +323,8 @@ def disk_fixture(count=3):
                  "verdict": "unproven", "votes": [], "same_family": False, "family_fallback": False}
                 for c in claims]
     if verdicts:
-        raw = pc.validate_vote("C01", vote(verdict="pre-existing", severity="S2"), compare_base=True)
+        raw = pc.validate_vote("C01", vote(verdict="pre-existing", severity="S2"), compare_base=True,
+                               format=pc.LEGACY_FORMAT)
         verdict, severity = pc.aggregate_votes([raw], required=1)
         verdicts[0].update(verdict=verdict, severity=severity, votes=[
             dict(raw, seat="verifier", family="anthropic", slot=1, same_family=False),
@@ -408,3 +409,56 @@ def test_verifier_retry_uses_peer_provenance_not_failed_seat_families():
     assert pc.choose_verifier([GPT, CLAUDE, CLAUDE2, GPT2], {"r": "openai"}, {GPT[0], CLAUDE[0]},
                               cross_family=True, peer_families={"anthropic"},
                               prefer_family="openai") == CLAUDE2
+
+
+def reachability_vote(**fields):
+    return dict(vote(verdict="real", base="", added_guard="", attribution="unknown",
+                     preconditions=[{"condition": "Key supplied", "source": "documented-action", "file": "guide.md",
+                                     "line": 7, "quote": "Set the key", "explanation": "Users set it before starting"}]),
+                **fields)
+
+
+def test_v2_head_only_and_inconclusive_base_do_not_remove_a_real_vote():
+    raw = reachability_vote()
+    assert pc.validate_vote("C01", raw, compare_base=False) == raw
+    inconclusive = dict(raw, base="base cannot be traced beyond src/a.py:2")
+    assert pc.validate_vote("C01", inconclusive, compare_base=True) == inconclusive
+    assert pc.required_votes(pc.verify_config({"verify": {}}, "lite", "pr"), raw) == 2
+
+
+@pytest.mark.parametrize("change", [{"source": "fixture"}, {"line": True}, {"line": 0}, {"file": ""},
+                                    {"quote": ""}, {"condition": ""}, {"explanation": ""}])
+def test_v2_production_precondition_has_checkable_structure(change):
+    raw = reachability_vote()
+    raw["preconditions"][0].update(change)
+    with pytest.raises(ValueError, match="preconditions"):
+        pc.validate_vote("C01", raw, compare_base=True)
+
+
+@pytest.mark.parametrize("changes,match", [({"preconditions": []}, "production preconditions"),
+    ({"attribution": "introduced"}, "base comparison evidence"),
+    ({"attribution": "incomplete", "base": "base evidence"}, "added_guard"),
+    ({"trigger": ""}, "head trigger"), ({"checked": []}, "checked"),
+    ({"verdict": "not-real", "severity": "none"}, "refutation")])
+def test_v2_rejects_incomplete_evidence(changes, match):
+    with pytest.raises(ValueError, match=match):
+        pc.validate_vote("C01", reachability_vote(**changes), compare_base=True)
+
+
+def test_v1_projection_reaggregates_attribution_only_dispute_and_preserves_missing_slots(tmp_path):
+    merge, rows = disk_fixture(2)
+    rows[0].update(verdict="contested", severity="none", votes=[vote(severity="S2"),
+                   vote(verdict="pre-existing", severity="S3")])
+    rows[1].update(verdict="unproven", votes=[{"verdict": None, "error": "timeout"},
+                                            vote(claim="C02", trigger="")])
+    persist(tmp_path, merge, rows)
+    native, _ = pc.load_claim_rows(tmp_path)
+    projected, _ = pc.load_claim_rows(tmp_path, reachability=True)
+    assert native[0]["verdict"] == "contested"
+    assert (projected[0]["verdict"], projected[0]["severity"], projected[0]["attribution"]) == ("real", "S3", "unknown")
+    assert [v["attribution"] for v in projected[0]["votes"]] == ["introduced", "pre-existing"]
+    assert all("preconditions" not in v for v in projected[0]["votes"])
+    assert projected[1]["verdict"] == "unproven"
+    assert projected[1]["votes"][0]["error"] == "timeout"
+    assert projected[1]["votes"][1]["error"].startswith("invalid historical vote")
+    assert pc.load_claim_rows(tmp_path)[0] == native

@@ -223,7 +223,7 @@ cells count as one evidence source, not independent corroboration.
 For PRs with `"verify": {}` at the top level or inside `lite` in `pr.json`,
 `lite` merges the pooled rows into canonical claims and dispatches fresh checks
 without forking the gatherer. No separate `verify-pr` step is needed. The report
-leads with verified **introduced or incomplete S1+S2 claims**, not the severity
+leads with verified **real S1+S2 claims** with their attribution split, not the severity
 raised by the panel, and preserves the original member rows and verdict evidence. `unproven`
 means there is not enough verified evidence, not that the claim is false.
 Design and PRs without the opt-in still use `lite.consolidate`. Seats come from

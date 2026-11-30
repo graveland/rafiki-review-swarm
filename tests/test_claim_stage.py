@@ -37,10 +37,15 @@ def group(i=1, *members):
 
 
 def vote(claim="C01", verdict="introduced", severity="S2", **kw):
-    return {"claim": claim, "verdict": verdict, "severity": severity,
-            "trigger": "tree/src/foo.go:10 deciding guard", "base": "base_tree/src/foo.go:10 base guard",
+    attribution = verdict if verdict in pr_claims.ATTRIBUTIONS[:-1] else "unknown"
+    real = pr_claims.reachability_verdict(verdict) == "real"
+    preconditions = [{"condition": "caller reaches entry", "source": "production-code", "file": "src/bar.go",
+                      "line": 1, "quote": "package head", "explanation": "Production entry is in this package"}]
+    return {"claim": claim, "verdict": pr_claims.reachability_verdict(verdict), "attribution": attribution,
+            "severity": severity, "trigger": "tree/src/foo.go:10 deciding guard" if real else "",
+            "base": "base_tree/src/foo.go:10 base guard" if real and attribution != "unknown" else "",
             "refutation": "head has a guard" if verdict == "not-real" else "",
-            "checked": ["tree/src/foo.go:10"], **kw}
+            "checked": ["tree/src/foo.go:10"], "added_guard": "", "preconditions": preconditions if real else [], **kw}
 
 
 def respond(fake, monkeypatch, replies):
@@ -123,7 +128,7 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
             if k == "merge" else vote())
     out = run_stage(fake, home)
     vdir = rdir / "verify/01"
-    assert out["claims"] == 1 and out["raw_rows"] == 2 and out["introduced"] == 1
+    assert out["claims"] == 1 and out["raw_rows"] == 2 and out["real"] == 1
     assert finish == [rdir]
     assert not (rdir / pr_verify.CLAIM).exists()
     rows, raw = pr_claims.load_claim_rows(vdir)
@@ -159,11 +164,11 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
             assert payload["mechanism"] == quote + " missing guard"
             assert "Base comparison enabled after head reachability is established" in prompt
             assert "Do not inspect `base_tree/` (base) unless you have first established reachability" in prompt
-            assert "stop and return `not-real` with that line" in prompt
-            assert "The same consequence on base cannot establish reachability on head" in prompt
-            assert "the PR adds no code on that path intended to prevent it" in prompt
-            assert 'in `added_guard`, quote the added safeguard' in prompt
-            assert 'This is usually S2 or S3; use S1 only when' in prompt
+            assert "Quote the refuting head line" in prompt
+            assert "Enumerate every production prerequisite" in prompt
+            assert "no safeguard was added on that path to prevent it" in prompt
+            assert 'Separately quote the new safeguard' in prompt
+            assert "not the candidate's rating or the attribution" in prompt
             assert 'already possible on base does not justify S1' not in prompt
 
 
@@ -210,7 +215,7 @@ def test_merge_retries_once_before_any_vote(tmp_path, fake_rafiki, monkeypatch, 
     vdir = rdir / "verify/01"
     if recovered:
         _, stats = shared(fake_rafiki, rdir, run, project, timeout=0)
-        assert stats["introduced"] == 1
+        assert stats["real"] == 1
         assert dispatches == ["merge", "merge-try-02", "vote-c01-slot-01-try-01"]
     else:
         with pytest.raises(Fail, match="merge did not produce a usable object after 2 attempts"):
@@ -278,12 +283,12 @@ ADDED_GUARD = "tree/src/foo.go:10 `if blocked { return }` skips requests without
 
 
 @pytest.mark.parametrize("raised, first, n, verdict", [
-    (" s1 ", vote(severity="S2"), 1, "introduced"),
+    (" s1 ", vote(severity="S2"), 1, "real"),
     ("S3", vote(severity="S1"), 2, "contested"),
     ("S3", vote(verdict="incomplete", severity="S1", added_guard=ADDED_GUARD), 2, "contested"),
-    ("S1", vote(verdict="incomplete", severity="S2", added_guard=ADDED_GUARD), 1, "incomplete"),
+    ("S1", vote(verdict="incomplete", severity="S2", added_guard=ADDED_GUARD), 1, "real"),
     ("S1", vote(verdict="incomplete", severity="S1"), 1, "unproven"),
-    ("S1", vote(verdict="pre-existing", severity="S2"), 1, "pre-existing"),
+    ("S1", vote(verdict="pre-existing", severity="S2"), 1, "real"),
     ("S3", vote(claim="C99", severity="S1"), 1, "unproven"),
     ("S3", dict(vote(severity="S1"), base=""), 1, "unproven"),
 ])
@@ -300,14 +305,14 @@ def test_escalation_depends_on_the_first_valid_vote(tmp_path, fake_rafiki, monke
         assert row["votes"][0]["verdict"] is None and row["votes"][0]["error"]
     if verdict == "contested":
         assert [v["verdict"] for v in row["votes"]] == [first["verdict"], "not-real"]
-    if "added_guard" in first:
+    if first.get("added_guard"):
         assert row["votes"][0]["added_guard"] == ADDED_GUARD
         state = read(vdir / "state.json")
         assert any((job.get("vote") or {}).get("added_guard") == ADDED_GUARD for job in state["jobs"].values())
-    if verdict == "incomplete":
+    if row.get("attribution") == "incomplete":
         disk(rdir / "state.json", {"status": "done"})
         [prior] = pr_gather.prior_rows(home, {"since_run": run["run_id"], "project": run["project"]})
-        assert prior["verdict"] == "incomplete" and prior["id"] == "verify/01/C01"
+        assert prior["verdict"] == "real" and prior["id"] == "verify/01/C01"
 
 
 def test_late_baseline_slot_and_parked_child(tmp_path, fake_rafiki, monkeypatch):
@@ -371,7 +376,7 @@ def test_unavailable_records_alternate_and_family_loss(tmp_path, fake_rafiki, mo
     assert row["same_family"] is False
     assert row["family_fallback"] is (failure != "all")
     if failure != "all":
-        assert row["verdict"] == "introduced"
+        assert row["verdict"] == "real"
         assert st["ballots"]["C01"]["slots"][1]["verifier_families"] == ["openai", "openai"]
     else:
         assert row["verdict"] == "unproven" and all(v["verdict"] is None for v in row["votes"])
@@ -392,7 +397,7 @@ def test_at_cap_requeues_without_consuming_retry(tmp_path, fake_rafiki, monkeypa
     run_stage(fake, home)
     assert attempted[-1] == attempted[-2]
     [row], _ = pr_claims.load_claim_rows(rdir / "verify/01")
-    assert row["verdict"] == "introduced" and row["family_fallback"] is False
+    assert row["verdict"] == "real" and row["family_fallback"] is False
 
 
 @pytest.mark.parametrize("failure", ["stop", "exception"])
@@ -456,7 +461,7 @@ def test_disabled_base_and_unsafe_model_paths_not_read(tmp_path, fake_rafiki, mo
     [row], raw = pr_claims.load_claim_rows(rdir / "verify/01")
     assert row["file"] == "" and row["verdict"] == "unproven"
     assert set(paths) == {r["file"] for r in raw.values()}
-    assert all("compare_base" in v["error"] for v in row["votes"])
+    assert all("comparison is disabled" in v["error"] for v in row["votes"])
 
 
 def test_timeout_is_not_availability_and_not_a_negative_vote(tmp_path, fake_rafiki, monkeypatch):
@@ -1027,7 +1032,7 @@ def test_lite_claude_vote_parks_then_collects_plain_sdk_transcript(tmp_path, fak
     sdk = SimpleNamespace(get_preset=fake_rafiki.get_preset, spawn=spawn, get=get, export=export, stop=stop)
     monkeypatch.setattr(pr_verify.time, "sleep", lambda _: None)
     vdir, stats = shared(Rafiki(sdk), rdir, run, project, specs=seats)
-    assert stats["introduced"] == 1 and stopped == ["merge", vote_key]
+    assert stats["real"] == 1 and stopped == ["merge", vote_key]
     assert [event for key, event in events if key == vote_key] == ["spawn", "get", "get", "export", "stop"]
     [row], _ = pr_claims.load_claim_rows(vdir)
     assert row["votes"][0]["family"] == "anthropic"
@@ -1035,3 +1040,35 @@ def test_lite_claude_vote_parks_then_collects_plain_sdk_transcript(tmp_path, fak
     assert entry["collected"] and entry["conversation_id"] == f"session-{vote_key}"
     metrics = read(vdir / vote_key / "child.json")
     assert (metrics["kind"], metrics["input_tokens"], metrics["cost_usd"]) == ("claude", 123, None)
+
+
+def test_v2_attribution_disagreement_keeps_head_verdict_and_votes(tmp_path, fake_rafiki, monkeypatch):
+    home, rdir, run, project = setup_case(tmp_path, fake_rafiki, [cand("a", "issue")])
+    respond(fake_rafiki, monkeypatch, lambda key, _: (
+        {"claims": [group(1, "R000001")]} if key == "merge" else
+        vote(severity="S1") if "slot-01" in key else vote(verdict="pre-existing")))
+    vdir, summary = shared(fake_rafiki, rdir, run, project)
+    [row], _ = pr_claims.load_claim_rows(vdir)
+    assert (row["verdict"], row["severity"], row["attribution"]) == ("real", "S2", "unknown")
+    assert summary["real"] == 1 and summary["contested"] == 0
+    assert [v["attribution"] for v in row["votes"]] == ["introduced", "pre-existing"]
+    from review_swarm import pr_report
+    disk(rdir / "state.json", {"status": "done"})
+    body = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
+    assert "**1 real S1+S2 claim** (0 introduced, 0 incomplete, 0 pre-existing, 1 unknown)." in body
+    assert "Attribution differs across votes: introduced, pre-existing" in body
+    assert "- Base:" in body and "- Production prerequisite:" in body
+
+
+@pytest.mark.parametrize("change,match", [({"quote": "invented quote"}, "does not match"),
+                                          ({"line": 201}, "does not match"),
+                                          ({"file": "../packet/intent.md"}, "not a file inside")])
+def test_v2_unverifiable_production_citation_becomes_missing_vote(tmp_path, fake_rafiki, monkeypatch, change, match):
+    _, rdir, run, project = setup_case(tmp_path, fake_rafiki, [cand("a", "issue")])
+    answer = vote(severity="S1")
+    answer["preconditions"][0].update(change)
+    respond(fake_rafiki, monkeypatch, lambda key, _: {"claims": [group(1, "R000001")]} if key == "merge" else answer)
+    vdir, _ = shared(fake_rafiki, rdir, run, project)
+    [row], _ = pr_claims.load_claim_rows(vdir)
+    assert row["verdict"] == "unproven"
+    assert len(row["votes"]) == 1 and match in row["votes"][0]["error"]

@@ -1,4 +1,4 @@
-"""Claim identity, verifier selection, and the shared claim-v1 disk contract."""
+"""Claim identity, verifier selection, and the versioned claim disk contract."""
 
 from collections import Counter
 from copy import deepcopy
@@ -9,9 +9,13 @@ import re
 
 
 SEVERITIES = ("S1", "S2", "S3", "none")
-PR_VERDICTS = ("introduced", "incomplete")
-VOTE_VERDICTS = (*PR_VERDICTS, "pre-existing", "not-real", "unproven")
-FORMAT = "claim-v1"
+PR_VERDICTS = ("introduced", "incomplete")  # Historical PR attribution buckets.
+ATTRIBUTIONS = (*PR_VERDICTS, "pre-existing", "unknown")
+LEGACY_VOTE_VERDICTS = (*ATTRIBUTIONS[:-1], "not-real", "unproven")
+VOTE_VERDICTS = ("real", "not-real", "unproven")
+LEGACY_FORMAT = "claim-v1"
+FORMAT = "claim-v2"
+FORMATS = (LEGACY_FORMAT, FORMAT)
 _CLAIM_ID = re.compile(r"C[0-9]+")
 _ROW_ID = re.compile(r"R[0-9]{6,}")
 _TEXT_FIELDS = ("title", "mechanism", "consequence")
@@ -219,14 +223,14 @@ def choose_verifier(seats, raisers, used, *, cross_family, opposite_of=None, pee
     return min((s for s in seats if s[0] not in raisers and s[0] not in used), key=rank, default=None)
 
 
-def validate_vote(claim_id, raw, *, compare_base):
+def _validate_v1_vote(claim_id, raw, *, compare_base):
     """Check shape and evidence presence, not the accuracy of a quotation."""
     if not isinstance(raw, dict):
         raise ValueError("vote must be an object")
     if raw.get("claim") != claim_id:
         raise ValueError(f"claim must match {claim_id!r}")
     verdict, severity = raw.get("verdict"), raw.get("severity")
-    if verdict not in VOTE_VERDICTS:
+    if verdict not in LEGACY_VOTE_VERDICTS:
         raise ValueError("invalid verdict")
     if severity not in SEVERITIES:
         raise ValueError("invalid severity")
@@ -257,10 +261,64 @@ def validate_vote(claim_id, raw, *, compare_base):
     return raw
 
 
+def validate_vote(claim_id, raw, *, compare_base, format=FORMAT):
+    """Validate a vote's evidence shape. The runtime also checks cited head text."""
+    if format == LEGACY_FORMAT:
+        return _validate_v1_vote(claim_id, raw, compare_base=compare_base)
+    if format != FORMAT:
+        raise ValueError(f"unknown vote format {format!r}")
+    if not isinstance(raw, dict) or raw.get("claim") != claim_id:
+        raise ValueError(f"claim must match {claim_id!r}")
+    verdict, severity, attribution = (raw.get(k) for k in ("verdict", "severity", "attribution"))
+    if verdict not in VOTE_VERDICTS or severity not in SEVERITIES or attribution not in ATTRIBUTIONS:
+        raise ValueError("invalid verdict, severity, or attribution")
+    for key in ("trigger", "base", "refutation", "added_guard"):
+        if not isinstance(raw.get(key), str):
+            raise ValueError(f"{key} must be a string")
+    checked = raw.get("checked")
+    if not isinstance(checked, list) or not all(_present(item) for item in checked):
+        raise ValueError("checked must be a list of nonempty strings")
+    conditions = raw.get("preconditions")
+    if not isinstance(conditions, list):
+        raise ValueError("preconditions must be a list")
+    for i, condition in enumerate(conditions):
+        if (not isinstance(condition, dict)
+                or condition.get("source") not in ("production-code", "documented-action")
+                or not _positive_int(condition.get("line"))
+                or not all(_present(condition.get(k)) for k in ("condition", "file", "quote", "explanation"))):
+            raise ValueError(f"preconditions[{i}] requires a condition, production source, file, line, quote, and explanation")
+    if not compare_base and raw["base"].strip():
+        raise ValueError("base evidence is not permitted when comparison is disabled")
+    if attribution != "incomplete" and raw["added_guard"].strip():
+        raise ValueError("added_guard is only permitted for incomplete attribution")
+    if verdict == "real":
+        if not (_present(raw["trigger"]) and checked and conditions and severity != "none"):
+            raise ValueError("real requires head trigger, checked evidence, production preconditions, and severity")
+        if raw["refutation"].strip():
+            raise ValueError("real cannot have refutation evidence")
+        if attribution != "unknown" and not (compare_base and _present(raw["base"])):
+            raise ValueError("specified attribution requires base comparison evidence")
+        if attribution == "incomplete" and not _present(raw["added_guard"]):
+            raise ValueError("incomplete attribution requires added_guard evidence")
+    elif (attribution != "unknown" or severity != "none" or not _present(raw["refutation"])
+          or (verdict == "not-real" and not checked)):
+        raise ValueError("non-real verdicts require unknown attribution, no severity, and refutation; not-real requires checked evidence")
+    return raw
+
+
+def aggregate_attribution(votes):
+    values = {v.get("attribution", "unknown") for v in votes if v and v.get("verdict") == "real"}
+    return next(iter(values)) if len(values) == 1 else "unknown"
+
+
+def reachability_verdict(verdict):
+    return "real" if verdict in ATTRIBUTIONS[:-1] else verdict
+
+
 def required_votes(cfg, first):
     """Escalate only for a valid qualifying vote in the first baseline slot."""
     baseline = cfg["per_claim"]
-    if first and first["verdict"] in PR_VERDICTS and first["severity"] in cfg["escalate"]:
+    if first and first["verdict"] == "real" and first["severity"] in cfg["escalate"]:
         return max(baseline, cfg["escalate_to"])
     return baseline
 
@@ -298,9 +356,9 @@ def _require(test, where, reason):
         raise ValueError(f"{where}: {reason}")
 
 
-def _versioned_object(doc, where):
-    _require(isinstance(doc, dict) and doc.get("format") == FORMAT, where,
-             f"expected an object with format {FORMAT!r}")
+def _versioned_object(doc, where, expected=FORMATS):
+    _require(isinstance(doc, dict) and doc.get("format") in expected, where,
+             f"expected an object with format in {expected!r}")
 
 
 def _claim_order(claim):
@@ -308,14 +366,16 @@ def _claim_order(claim):
     return len(digits), digits
 
 
-def load_claim_rows(vdir):
-    """Return verdicts with fallback flags, and raw payloads keyed by occurrence ID."""
+def load_claim_rows(vdir, *, reachability=False):
+    """Read native claim rows, or explicitly project v1 to historical reachability."""
     vdir = Path(vdir)
     state_path = vdir / "state.json"
-    _versioned_object(_decode(_read(state_path), state_path), state_path)
+    state = _decode(_read(state_path), state_path)
+    _versioned_object(state, state_path)
+    fmt = state["format"]
     merge_path = vdir / "merge.json"
     merge = _decode(_read(merge_path), merge_path)
-    _versioned_object(merge, merge_path)
+    _versioned_object(merge, merge_path, (fmt,))
     for key in ("rows", "claims", "notes"):
         _require(isinstance(merge.get(key), list), merge_path, f"{key} must be a list")
 
@@ -355,7 +415,7 @@ def load_claim_rows(vdir):
     for i, text in enumerate(lines, 1):
         where = f"{verdict_path}:{i}"
         verdict = _decode(text, verdict_path, i)
-        _versioned_object(verdict, where)
+        _versioned_object(verdict, where, (fmt,))
         claim_id = verdict.get("id")
         _require(isinstance(claim_id, str) and claim_id in claims, where, f"unknown claim id {claim_id!r}")
         _require(claim_id not in verdicts, where, f"duplicate verdict for {claim_id!r}")
@@ -367,10 +427,29 @@ def load_claim_rows(vdir):
         fallback = canonical["fallback"]
         if "fallback" in verdict:
             _require(verdict["fallback"] is fallback, where, f"{claim_id} fallback does not match merge.json")
-        _require(verdict.get("verdict") in (*VOTE_VERDICTS, "contested"), where, "invalid verdict")
+        allowed = VOTE_VERDICTS if fmt == FORMAT else LEGACY_VOTE_VERDICTS
+        _require(verdict.get("verdict") in (*allowed, "contested"), where, "invalid verdict")
+        if fmt == FORMAT:
+            _require(verdict.get("attribution") in ATTRIBUTIONS, where, "invalid attribution")
         for key in ("severity", "raised_severity"):
             _require(verdict.get(key) in SEVERITIES, where, f"invalid {key}")
         _require(isinstance(verdict.get("votes"), list), where, "votes must be a list")
+        if fmt == FORMAT:
+            compare_base = (state.get("config") or {}).get("compare_base", True)
+            valid = []
+            for slot in verdict["votes"]:
+                _require(isinstance(slot, dict), where, "vote slot must be an object")
+                if slot.get("verdict") is None:
+                    _require(_present(slot.get("error")), where, "missing vote needs an error")
+                    continue
+                try:
+                    valid.append(validate_vote(claim_id, slot, compare_base=compare_base))
+                except ValueError as exc:
+                    raise ValueError(f"{where}: {claim_id} invalid stored vote: {exc}") from exc
+            verdict_result, severity = aggregate_votes(valid, len(verdict["votes"]))
+            attribution = aggregate_attribution(valid) if verdict_result == "real" else "unknown"
+            _require((verdict["verdict"], verdict["severity"], verdict["attribution"])
+                     == (verdict_result, severity, attribution), where, "aggregate does not match votes")
         for key in ("sources", "raised_by"):
             values = verdict.get(key)
             _require(isinstance(values, list) and all(isinstance(v, str) for v in values),
@@ -380,4 +459,36 @@ def load_claim_rows(vdir):
         verdicts[claim_id] = dict(verdict, fallback=fallback)
     _require(verdicts.keys() == claims.keys(), verdict_path,
              f"missing verdicts for {sorted(claims.keys() - verdicts.keys())!r}")
-    return sorted(verdicts.values(), key=_claim_order), raw_by_row_id
+    rows = sorted(verdicts.values(), key=_claim_order)
+    if reachability and fmt == LEGACY_FORMAT:
+        rows = [_project_v1_row(row, state.get("config") or {}) for row in rows]
+    return rows, raw_by_row_id
+
+
+def _project_v1_row(row, config):
+    """Translate old labels, retaining unverified historical evidence and slot errors."""
+    old = row["verdict"]
+    projected = dict(row, verdict=reachability_verdict(old),
+                     attribution=old if old in ATTRIBUTIONS[:-1] else "unknown", historical_verdict=old)
+    votes, valid = [], []
+    for slot in row["votes"]:
+        vote = slot.copy() if isinstance(slot, dict) else {"verdict": None, "error": "invalid historical slot"}
+        label = vote.get("verdict")
+        if label is not None:
+            try:
+                validate_vote(row["id"], vote, compare_base=config.get("compare_base", True), format=LEGACY_FORMAT)
+            except ValueError as exc:
+                vote.update(verdict=None, error=vote.get("error") or f"invalid historical vote: {exc}",
+                            historical_verdict=label)
+            else:
+                vote.update(verdict=reachability_verdict(label),
+                            attribution=label if label in ATTRIBUTIONS[:-1] else "unknown", historical_verdict=label)
+                valid.append(vote)
+        votes.append(vote)
+    if votes:
+        baseline = config.get("per_claim")
+        required = max(len(votes), baseline) if _positive_int(baseline) else len(votes)
+        projected["verdict"], projected["severity"] = aggregate_votes(valid, required)
+        projected["attribution"] = (aggregate_attribution(valid) if projected["verdict"] == "real" else "unknown")
+    projected["votes"] = votes
+    return projected

@@ -48,7 +48,7 @@ def vote(verdict, severity, *, seat="check-a", family="anthropic", trigger="", b
 def verdict(claim, result, severity, raised, votes, *, sources=("independent",),
             raised_by=("independent",), same_family=False, family_fallback=False):
     slots = [dict(v, slot=i, claim=claim["id"]) for i, v in enumerate(votes, 1)]
-    return dict({k: v for k, v in claim.items() if k != "fallback"}, format=pr_claims.FORMAT,
+    return dict({k: v for k, v in claim.items() if k != "fallback"}, format=pr_claims.LEGACY_FORMAT,
                 verdict=result, severity=severity, raised_severity=raised, votes=slots,
                 sources=list(sources), raised_by=list(raised_by), same_family=same_family,
                 family_fallback=family_fallback)
@@ -83,7 +83,7 @@ def attempt(tmp_path, *, empty=False, include_incomplete=False):
     wrj(stale_review / "prior.jsonl", [{"reason": "STALE PRIOR"}])
     vdir = rdir / "verify" / "02"
     vdir.mkdir()
-    dump(vdir / "state.json", {"format": pr_claims.FORMAT, "stage": "lite", "review": "02", "seats": SEATS,
+    dump(vdir / "state.json", {"format": pr_claims.LEGACY_FORMAT, "stage": "lite", "review": "02", "seats": SEATS,
                                "ballots": {"C01": {"sources": {"fork-a": ["openai"], "fork-b": ["openai"],
                                                                "independent": ["anthropic"]}},
                                            "C03": {"sources": {"untracked": ["unknown"]}}}})
@@ -135,7 +135,7 @@ def attempt(tmp_path, *, empty=False, include_incomplete=False):
         rows, claims, verdicts = [], [], []
     else:
         wrj(vdir / "claims.jsonl", [{"lens": "selected-lens", "verdict": "refuted", "findings": [c8]}])
-    dump(vdir / "merge.json", {"format": pr_claims.FORMAT, "rows": rows[::-1], "claims": claims, "notes": []})
+    dump(vdir / "merge.json", {"format": pr_claims.LEGACY_FORMAT, "rows": rows[::-1], "claims": claims, "notes": []})
     wrj(vdir / "verdicts.jsonl", verdicts[::-1])
     return rdir, vdir, rows
 
@@ -282,7 +282,7 @@ def test_claim_report_orders_tied_claim_ids_numerically(tmp_path):
     raw = pr_claims.snapshot_rows([candidate(str(i), f"issue {i}", "S2", "independent")
                                   for i in (100, 11, 99)], [])
     groups = [group(f"C{i}", [row], fallback=False) for i, row in zip((100, 11, 99), raw)]
-    dump(vdir / "merge.json", {"format": pr_claims.FORMAT, "rows": raw, "claims": groups, "notes": []})
+    dump(vdir / "merge.json", {"format": pr_claims.LEGACY_FORMAT, "rows": raw, "claims": groups, "notes": []})
     wrj(vdir / "verdicts.jsonl", [verdict(c, "introduced", "S2", "S2", [positive("S2")]) for c in groups])
     text = pr_report.write_report(rdir, tmp_path / "report.md").read_text()
     assert re.findall(r"^### (C\d+):", section(text, "Introduced"), re.M) == ["C11", "C99", "C100"]

@@ -410,6 +410,7 @@ def claim_lite(lite, monkeypatch):
     path = lite.rdir / "project/pr.json"
     path.write_text(json.dumps(project))
     rk = lite.rk
+    (lite.rdir / "tree/src/bar.go").write_text("package head\n")
     del rk.presets[LITE["consolidate"]]
     rk.presets.update({LITE["gather"]: {"model": "gptapi/gather"},
                        LITE["panel"][1]: {"model": "gptapi/panel", "context_window": 200_000},
@@ -519,7 +520,7 @@ def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite,
     assert refused_mutators and statuses == ["lite-running", "done"] and max(peaks) == 2
     assert set(rk._children) == set(rk.stops) and not (rdir / pr_lite.CLAIM).exists()
     assert [p.name for p in (rdir / "verify").iterdir()] == ["01"]
-    assert out["candidates"] == 4 and out["introduced"] == 2 and out["claim_findings"] == 1, (
+    assert out["candidates"] == 4 and out["real"] == 2 and out["claim_findings"] == 1, (
         (rdir / "verify/01/verdicts.jsonl").read_text())
     # The second lite call performs route preflight, but cannot claim or spawn.
     assert len(set(cfg_reads[:6])) == 6 and cfg_reads[6:] == cfg_reads[:6]
@@ -552,13 +553,13 @@ def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite,
     assert sum(r["children"] for r in stats["seats"]) == len(rk._children)
     assert stats["cost_usd"] == pytest.approx(0.18)
     report = pr_report.write_report(rdir, rdir.parent / "claim-report.md").read_text()
-    assert "2 S1+S2 claims against the PR (introduced or incomplete)" in report and "Checklist finding" in report and "R000005" in report
+    assert "2 real S1+S2 claims" in report and "Checklist finding" in report and "R000005" in report
     gold = lite.home.projects / "demo/gold/bugs.jsonl"
     gold.write_text(json.dumps({"bug": "stale", "case": "stale-after-change", "commit": lite.run["head"],
                                 "grade": "real", "titles": ["Stale a"], "locations": ["src/a.py:1"],
-                                "expected_verdict": "introduced"}) + "\n")
+                                "expected_reachability": "real", "test_established": True}) + "\n")
     (comparison,) = analysis.compare_pr(lite.home, [lite.run["run_id"]])
-    assert comparison["format"] == "claim-v1" and comparison["raw_rows"] == 5
+    assert comparison["format"] == "claim-v2" and comparison["raw_rows"] == 5
     assert comparison["classification_accuracy"] == 1.0 and comparison["recall"] == 1.0
     assert comparison["precision"] == 0.5 and comparison["all_child_dollars"] == pytest.approx(stats["cost_usd"])
     assert comparison["all_child_count"] == len(rk._children) and not comparison["children_unknown_kind"]
@@ -741,14 +742,14 @@ def test_head_only_claim_lite_without_consolidator_or_base(claim_lite, monkeypat
             answer = {"claims": [group(1, "R000001", "R000002")]}
         elif key and key.startswith("vote-"):
             assert "Base comparison disabled" in kw["instruction"]
-            answer = vote(verdict="not-real", severity="none", base="")
+            answer = vote(verdict="real")
         else:
             return original(name, **kw)
         lite.rk.answers[name] = "```json\n" + json.dumps(answer) + "\n```"
         return original(name, **kw)
 
     monkeypatch.setattr(lite.rk, "spawn_seat", spawn)
-    assert run_stage(lite, focus=["general"])["not-real"] == 1
+    assert run_stage(lite, focus=["general"])["real"] == 1
     [note] = friction_of(lite.rdir, "context-window")
     assert (note["stage"], note["attempt"], note["seat"]) == ("lite", "01", LITE["panel"][1])
 

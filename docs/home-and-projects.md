@@ -115,7 +115,7 @@ stages and their presets are separate.
 | Key | Meaning | Lite default | Full default |
 | --- | --- | --- | --- |
 | `per_claim` | Positive integer, baseline vote slots per canonical claim | `1` | `2` |
-| `escalate` | Distinct severities (`S1`, `S2`, `S3`) that add slots when the first baseline vote is `introduced` or `incomplete` at one of these severities | `["S1"]` | `[]` |
+| `escalate` | Distinct severities (`S1`, `S2`, `S3`) that add slots when the first baseline vote is `real` at one of these severities | `["S1"]` | `[]` |
 | `escalate_to` | Positive integer, target slot count on escalation | `2` | `2` |
 | `compare_base` | Read the frozen base as well as the frozen head | `true` | `true` |
 | `cross_family` | Prefer family separation when selecting claim ballots | `true` | `true` |
@@ -125,16 +125,24 @@ checks head first. If a deciding head line prevents the consequence, the claim
 is `not-real` with that refutation, without consulting base. If head
 reachability is uncertain, the claim is `unproven`.
 
-Once the trigger is established on head, the verifier compares the same path
-on base. If base does not reach the consequence, the claim is `introduced`.
-If base reaches it too, the claim is `pre-existing` unless the change adds
-code on that path intended to prevent it and that code misses the case. This
-last verdict is `incomplete` and requires a separate `added_guard` vote field
-quoting the new head code and explaining what it misses, in addition to the
-trigger and base evidence. It is a gap in the change's intended safeguard, not
-a regression. It does not mean a vote was missing or the run did not complete.
-Head-only mode (`compare_base: false`) can only refute a claim on head evidence
-or leave it unproven.
+A `real` vote requires a quoted head trigger and a `preconditions` array naming
+all prerequisites. Each entry carries `condition`, `source` (`production-code`
+or `documented-action`), head-relative `file`, positive one-based `line`, exact
+`quote`, and `explanation` of how the condition arises. The driver checks the
+citation against frozen head; the verifier must reason about its meaning and
+completeness. Test fixtures and hand edits do not establish production states.
+Rare paths and documented operator or user actions can be reachable. The
+verifier never executes source code, builds or tests.
+
+Only after establishing head reachability does the verifier compare the same
+trigger on base. Attribution is `introduced` if base does not reach the
+consequence, `pre-existing` if base also reaches it with no new safeguard, or
+`incomplete` if an added safeguard was intended to prevent it but misses the
+case. Each attribution needs quoted base evidence; `incomplete` also needs
+`added_guard` quoting the new safeguard and explaining the missed case.
+Inconclusive or disabled comparison yields `unknown` attribution, not an
+unproven head verdict. Attribution disagreement does not contest reachability.
+
 `verify_claims: true` also checks "checked: nothing" answers before merge so
 refutations are included as raw findings.
 
@@ -179,13 +187,20 @@ aborted from `lite-running` or `lite-failed`, even if no verify attempt exists.
 Any verify artifacts stay on disk for inspection, but do not make the run
 eligible for grading, reporting or comparison.
 
-The report lists introduced, incomplete, contested, pre-existing, unproven,
-and not-real claims in that order. The headline counts introduced and
-incomplete claims of verified S1 or S2 only; pre-existing claims are not
-charged to the PR. For claim runs, `compare-pr` measures precision and recall
-for both introduced and incomplete as PR-attributed findings, while exact
-classification distinguishes their labels. Old claim-v1 runs remain readable
-without `added_guard` on their votes.
+New attempts use `claim-v2`. Reports put real claims in verified severity and
+attribution groups, show base evidence per vote, then list contested and
+unproven claims and fold not-real claims with their refutations. The headline
+counts all real S1 and S2 claims, with an attribution split alongside it.
+`compare-pr` and `grade` use reachability, with attribution advisory. Gold
+cases whose labels were established by tests have separate discovery recall
+and classification; undiscovered cases do not reduce classification accuracy.
+An aligned case with a missing or invalid ballot counts as discovered but is
+unmeasured for classification.
+Historical reports retain their native presentation. For regrading a `claim-v1`
+attempt, `load_claim_rows(vdir, reachability=True)` maps introduced, incomplete,
+and pre-existing to real in memory, without synthesizing head prerequisites or
+rewriting historical verification artifacts. Historical votes do not satisfy
+new evidence requirements merely because their labels were converted.
 Raised severity is retained separately, and every raw occurrence (`R000001`,
 etc.) belongs to exactly one claim and appears in the appendix. Align using
 member evidence rather than location alone. In `grades.jsonl`, a claim's grade
@@ -224,9 +239,11 @@ One JSON object per line, one bug per object:
   build refuses a slug no gold line carries.
 - `grade`: `real`, `mixed`, `nit` or `wrong`. Recall counts `real` and `mixed`
   as real bugs.
-- `expected_verdict`: optional exact claim verdict (`introduced`, `incomplete`,
-  `pre-existing`, `not-real`, `unproven` or `contested`). For claim comparisons,
-  `real` and `mixed` default to introduced when this field is absent.
+- `expected_verdict`: optional historical verdict label. Claim comparisons map
+  `introduced`, `incomplete`, and `pre-existing` to head reachability `real`.
+- `expected_reachability`: optional `real` or `not-real`, overriding the
+  historical label for reachability comparisons. Set `test_established: true`
+  only when an executed test established that label on the pinned revision.
 - `description`: what the bug is.
 - `locations`: a list of `file:line` strings. A finding matches a gold bug when
   it is in the same file and within 30 lines of one of these.
