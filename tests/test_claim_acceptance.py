@@ -68,11 +68,13 @@ def calibration(tmp_path):
         stratum = "S2" if case.startswith("S2-") else "S1"
         slug = {"S2-30": "C", "S2-53": "D"}.get(case, case)
         gold.append({"case": case, "bug": slug, "commit": acceptance.HEAD[:8], "base": acceptance.BASE[:8],
-                     "pr": 869, "report_rows": list(ordinals), "expected_verdict": expected,
+                     "pr": 869, "report_rows": list(ordinals), "expected_reachability": expected,
+                     "expected_verdict": "pre-existing" if expected == "real" else expected,
                      "titles": [records[i - 1]["title"] for i in ordinals], "stratum": stratum,
                      "expected_attribution": "pre-existing", "expected_severities": ["S3"],
                      "test_established": case in acceptance.TEST_ESTABLISHED,
-                     "reproduced": [{"test": "TestFixture", "outcome": "Passed"}]})
+                     "reproduced": [{"test": "TestFixture", "outcome": "Passed"}]
+                     if case in acceptance.TEST_ESTABLISHED or case in {"B", "F"} else None})
         if slug != case:
             cases[case] = cases[slug].copy()
             continue
@@ -170,13 +172,14 @@ def test_historical_positives_project_to_real_independent_of_attribution(calibra
 def test_missing_cases_affect_discovery_only_and_static_mismatch_is_report_only(calibration, capsys):
     _, _, _, _, blocks, doc, save = calibration
     doc["cases"]["A"] = doc["s1_rows"]["1"] = []
-    set_label(blocks, doc["cases"]["B"][0], "unproven")
-    set_label(blocks, doc["cases"]["G"][0], "unproven")
+    for case in ("B", "F", "G"):
+        set_label(blocks, doc["cases"][case][0], "unproven")
     save()
     assert run_cli(calibration) == 0
     text = capsys.readouterr().out
     assert "22/23 historical S1 ordinals" in text and "discovery recall 15/16" in text
     assert "missing | MISSING" in text and "2. PASS" in text
+    assert text.count("report only (executed tests: TestFixture)") == 2
 
 
 def test_ambiguous_merge_does_not_decide_case(calibration, capsys):

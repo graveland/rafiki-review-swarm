@@ -40,7 +40,7 @@ REFERENCE = {
     "S2-91": ("real", (91,)),
 }
 
-TEST_ESTABLISHED = frozenset({"A", "C", "F", "G", "S2-30", "S2-46", "S2-74"})
+TEST_ESTABLISHED = frozenset({"A", "C", "G", "S2-30", "S2-46", "S2-74"})
 HISTORICAL_REAL = frozenset({"introduced", "incomplete", "pre-existing"})
 
 
@@ -96,11 +96,11 @@ def read_reference(path):
         stratum = "S2" if case.startswith("S2-") else "S1"
         require((e.get("commit"), e.get("base"), e.get("pr")) == (HEAD[:8], BASE[:8], 869),
                 path, f"{case}: wrong gold revision pair")
-        require(e.get("stratum") == stratum and e.get("expected_verdict") == expected
+        require(e.get("stratum") == stratum and e.get("expected_reachability") == expected
                 and e.get("report_rows") == list(ordinals), path, f"{case}: reference label or ordinals differ")
         established = case in TEST_ESTABLISHED
         require(e.get("test_established") is established, path, f"{case}: wrong test-established marker")
-        if established:
+        if established or case in {"B", "F"}:
             evidence = e.get("reproduced")
             require(isinstance(evidence, list) and evidence and all(
                 isinstance(item, dict) and text(item.get("test")) and text(item.get("outcome"))
@@ -314,8 +314,12 @@ def check(baseline, run, gold_path, alignment_path):
                             + (f" [{attribution}]" if attribution else ""))
         expected_attribution = gold[case].get("expected_attribution")
         advisory = f" ({expected_attribution})" if expected_attribution else ""
+        gate = status if case in TEST_ESTABLISHED else "report only"
+        if gate == "report only" and gold[case].get("reproduced"):
+            tests = ", ".join(item["test"] for item in gold[case]["reproduced"])
+            gate += f" (executed tests: {tests})"
         print(f"{case} | {expected}{advisory} | " + (", ".join(observed) or "-")
-              + f" | {', '.join(tags) or 'matched'} | {status if case in TEST_ESTABLISHED else 'report only'}"
+              + f" | {', '.join(tags) or 'matched'} | {gate}"
               + f" | {notes.get(case, '')}")
     real_s1 = [cid for cid, (outcome, _) in ballots.items() if outcome == ("real", "S1")]
     s1_claims = {cid for ids in ordinals.values() for cid in ids}
