@@ -178,8 +178,13 @@ def verify_coverage(rdir, vdir, chain, raw):
 
 def read_alignment(path, cases, verdicts, raw):
     doc = object_file(path)
-    require(doc.keys() == {"cases", "s1_rows", "rationale"}, path, "unexpected alignment fields")
+    require({"cases", "s1_rows", "rationale"} <= doc.keys()
+            and not (doc.keys() - {"cases", "s1_rows", "rationale", "ambiguous_cases"}),
+            path, "unexpected alignment fields")
     by_case, by_ordinal, notes = (doc[k] for k in ("cases", "s1_rows", "rationale"))
+    ambiguous = doc.get("ambiguous_cases", [])
+    require(isinstance(ambiguous, list) and all(isinstance(c, str) and c in cases for c in ambiguous)
+            and len(set(ambiguous)) == len(ambiguous), path, "ambiguous_cases must list distinct known cases")
     ordinals = {str(i) for i in range(1, 24)}
     require(isinstance(by_case, dict) and by_case.keys() == cases.keys()
             and isinstance(by_ordinal, dict) and by_ordinal.keys() == ordinals
@@ -208,7 +213,8 @@ def read_alignment(path, cases, verdicts, raw):
                                                for k in ("claim", "mechanism", "consequence", "evidence"))
                             for rid in verdicts[cid]["members"])
             require(supported, path, f"{case}/{cid}: missing substantive cited member evidence")
-    return by_case, by_ordinal, notes
+    require(all(by_case[case] for case in ambiguous), path, "ambiguous cases must have mapped claims")
+    return by_case, by_ordinal, notes, ambiguous
 
 
 def text(value):
@@ -275,7 +281,7 @@ def check(baseline, run, gold_path, alignment_path):
     rows, raw = analysis.claim_rows(vdir)
     verify_coverage(run, vdir, new_chain, raw)
     by_claim = {r["id"]: r for r in rows}
-    cases, ordinals, notes = read_alignment(alignment_path, gold, by_claim, raw)
+    cases, ordinals, notes, ambiguous_cases = read_alignment(alignment_path, gold, by_claim, raw)
     state = object_file(vdir / "state.json")
     try:
         cfg = pr_claims.verify_config({"verify": state["config"]}, "lite", "pr")
@@ -291,7 +297,8 @@ def check(baseline, run, gold_path, alignment_path):
         unions[slug].update(ids)
         for cid in ids:
             claims_to_bugs[cid].add(slug)
-    overmerges = {cid for cid, slugs in claims_to_bugs.items() if len(slugs) > 1}
+    overmerges = ({cid for cid, slugs in claims_to_bugs.items() if len(slugs) > 1}
+                  | {cid for case in ambiguous_cases for cid in cases[case]})
     print("Case | Expected (advisory attribution) | Claim: observed | Alignment | Criterion 2 | Rationale")
     scored = {}
     for case, (expected, _) in REFERENCE.items():

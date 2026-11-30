@@ -193,6 +193,17 @@ def test_ambiguous_merge_does_not_decide_case(calibration, capsys):
     assert "ambiguous | UNMEASURED" in text and "2. UNMEASURED:" in text and "3. PASS:" in text
 
 
+def test_explicit_ambiguous_case_is_discovered_but_unmeasured(calibration, capsys):
+    _, _, _, alignment, _, doc, _ = calibration
+    doc["ambiguous_cases"] = ["G"]
+    write_json(alignment, doc)
+    assert run_cli(calibration) == 1
+    text = capsys.readouterr().out
+    g = next(line for line in text.splitlines() if line.startswith("G |"))
+    assert "ambiguous | UNMEASURED" in g
+    assert "2. UNMEASURED:" in text and "discovery recall 16/16" in text
+
+
 def test_split_alias_cannot_hide_wrong_unambiguous_part(calibration, capsys):
     _, _, _, _, blocks, doc, save = calibration
     good = doc["cases"]["C"][0]
