@@ -99,7 +99,7 @@ class LiteFake(FakeRafiki):
 def lite(tmp_path, monkeypatch):
     target = tmp_path / "repo"
     first, head = two_commit_repo(target, remote="https://github.com/o/r.git")
-    home = make_home(tmp_path, target, pr_json={"lite": LITE})
+    home = make_home(tmp_path, target, pr_json={"lite": LITE, "verify": False})
     monkeypatch.setattr(pr_lite, "LENSES", write_lenses(tmp_path / "lenses"))
     monkeypatch.setattr(pr_lite, "POLL", 0)
     monkeypatch.setattr(pr_runs, "gh_pr_view",
@@ -195,11 +195,36 @@ def test_consolidator_words_map_onto_votes_and_an_unknown_word_stays_unsettled()
     assert any("second verdict" in n for n in notes) and any("'maybe'" in n for n in notes)
 
 
+def test_lite_policy_defaults_and_explicit_legacy_opt_out(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    path = project / "pr.json"
+    lite = {"gather": "s:g", "panel": ["s:p"]}
+    path.write_text(json.dumps({"lite": lite}))
+    cfg = pr_lite.lite_config(tmp_path, "pr")
+    assert cfg["verify"]["per_claim"] == 1 and "consolidate" not in cfg
+    path.write_text(json.dumps({"lite": {**lite, "verify": False}}))
+    with pytest.raises(Fail, match=r"lite\.consolidate must name a seat"):
+        pr_lite.lite_config(tmp_path, "pr")
+    path.write_text(json.dumps({"lite": {**lite, "verify": False, "consolidate": "s:c"}}))
+    cfg = pr_lite.lite_config(tmp_path, "pr")
+    assert cfg["verify"] is None and cfg["consolidate"] == "s:c"
+    assert pr_lite.lite_config(tmp_path, "design")["verify"] is None
+    assert pr_lite.lite_config(tmp_path, "delta")["verify"] is None
+
+
 # --- the stage ----------------------------------------------------------------------
 
 
-def test_the_stage_gathers_forks_and_consolidates(lite):
+@pytest.mark.parametrize("opt_out", ["top", "lite"])
+def test_the_stage_gathers_forks_and_consolidates(lite, opt_out):
     rk, rdir = lite.rk, lite.rdir
+    if opt_out == "lite":
+        path = rdir / "project/pr.json"
+        project = json.loads(path.read_text())
+        project["verify"] = {}
+        project["lite"]["verify"] = False
+        path.write_text(json.dumps(project))
     # Two findings (one per seat); the consolidator refutes the fork's, upholds the other.
     rk.answers[lite.prefix + "consolidate"] = "placeholder"
     calls = {}
@@ -430,11 +455,15 @@ def claim_lite(lite, monkeypatch):
     return lite, path, project
 
 
-def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite, monkeypatch):
+@pytest.mark.parametrize("default_policy", [False, True])
+def test_claim_lite_round_trips_fresh_workers_fallback_and_all_costs(claim_lite, monkeypatch, default_policy):
     lite, path, project = claim_lite
     rk, rdir = lite.rk, lite.rdir
     # The old key is ignored even if invalid and no matching preset exists.
     project["lite"].update(consolidate=42, verify={"escalate_to": 2})
+    if default_policy:
+        project.pop("verify")
+        project["lite"].pop("verify")
     path.write_text(json.dumps(project))
     nothing = {"checklist": [{"lens": "always-lens", "answer": "checked: nothing", "reason": "b is fine"}]}
     checklist = {"holds": False, "reasoning": "The flow does not read a.", "finding": {

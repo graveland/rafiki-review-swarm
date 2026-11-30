@@ -92,9 +92,12 @@ This file names the seats for the PR pipeline. `gather`, `finder`, `panel` and
 - `lite`: the optional configuration for the single-stage `pr` and `design`
   path. Set `gather` and `panel` (a nonempty list). The gather preset must be
   fundi. A fundi panel seat forks once per focus; a claude-kind seat gets one
-  independent whole-change cell. Design and non-opted-in PRs require
+  independent whole-change cell. Lite PRs use claim verification by default and
+  ignore `consolidate`. Design runs and PRs with `verify: false` require
   `consolidate`, which forks the gatherer when it is fundi and the pack fits,
-  and reads independently otherwise. Opted-in lite PRs ignore `consolidate`.
+  and reads independently otherwise. Default claim mode also needs the merge
+  and verifier presets installed on the daemon and direct model routes, as
+  described below. Check these before launching existing lite PR configurations.
 - `packet_exclude`: globs (`fnmatchcase`, so `*` crosses `/`) for changed files
   the packet leaves out whole, such as generated code. The change itself still
   reaches every seat through `packet/diff.patch`, and a range the gather seat
@@ -103,10 +106,18 @@ This file names the seats for the PR pipeline. `gather`, `finder`, `panel` and
 
 ### PR verification policy
 
-For a `pr` run, put `"verify": {}` in `pr.json` to opt in both
-tiers, or put the block inside `full` or `lite` to opt in just that tier.
-`full.verify` and `lite.verify` override top-level values key by key for their
-respective tiers. An absent block leaves legacy verification in place.
+For a `pr` run with a `lite` section in `pr.json`, lite uses claim
+verification by default, even when no `verify` block is present. The full tier
+remains opt-in: add `"verify": {}` at the top level to opt in full as well, or
+add it inside `full` to opt in only full. An object inside `lite` or `full`
+overrides top-level values key by key for that tier. Set `"verify": false` at
+the top level to disable claim verification in both tiers, or inside a tier to
+disable only that tier. A tier-level object after top-level `false` re-enables
+that tier with its defaults; a tier-level `false` overrides a top-level object.
+For PR runs, only `false` or an object is accepted; `null` and `true` are
+invalid. An already-created run resolves its frozen `pr.json` when lite starts,
+so an older PR without a block now uses the default and needs a frozen base.
+To retain legacy behavior, start a new run with the opt-out in its project config.
 `delta` always uses legacy verification in the full pipeline: its base is the
 previous review's head, not the original PR base. `lite` supports `pr` and
 `design` only. Design always uses legacy verification; whole-repository audit

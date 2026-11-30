@@ -56,14 +56,15 @@ For a change run, `<stage>` is `gather`, `review` or `verify-pr`, run in that
 order, or the single `lite` stage for a `pr` or `design` run whose project's
 `pr.json` has a `lite` section. Prefer `lite` for one PR: one gatherer reads the
 change, the fundi panel seats fork its conversation per lens, a claude-kind seat
-reviews independently. With `verify` or `lite.verify` present in `pr.json` (an
-empty object opts in), lite merges the pooled findings and uses fresh claim
-checks, without a second stage or any gather fork for verification. Design and
-non-opted-in PRs use the legacy consolidator. Its child grant is `--parallel` (default 6) plus the panel size plus one. Read its report's
+reviews independently. Lite PRs merge pooled findings and use fresh claim checks
+by default, without a second stage or any gather fork for verification. Set
+`"verify": false` at the top level or inside `lite` in `pr.json` to use the
+legacy consolidator; design runs always use it. Delta runs stay on the full
+legacy path. The child grant is `--parallel` (default 6) plus the panel size plus one. Read the report's
 "Raised by" line before leaning on agreement: forked seats share one gatherer's
 reading, so their agreement is not independent corroboration. For claim mode,
 lead with verified real S1+S2 claims and their attribution split, not raised severity.
-A claim-mode `incomplete` verdict is a gap in an added safeguard, not a missing
+`incomplete` attribution is a gap in an added safeguard, not a missing
 vote; `unproven` is not a refutation. Use `verify/NN/C01` for claim triage with `pr dispose`; it records no
 calibration grade. See the project's PR verification policy for grade keys.
 

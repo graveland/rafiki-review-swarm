@@ -199,11 +199,11 @@ def test_launch_lite_resolves_opt_in_and_legacy_panel_grants(tmp_path):
                              client=lambda: SimpleNamespace(spawn_script=lambda *a, **kw: launched.append(kw)))
     args = SimpleNamespace(stage_args=["--", "lite", rdir.name, "--parallel", "3"],
                            max_children=None, max_cost=None, repo="test")
-    for config in ({"lite": base, "verify": {}}, {"lite": {**base, "verify": {}}},
-                   {"lite": {**base, "consolidate": "s:c"}}):
+    for config in ({"lite": base}, {"lite": base, "verify": {}}, {"lite": {**base, "verify": {}}},
+                   {"lite": {**base, "consolidate": "s:c", "verify": False}}):
         path.write_text(json.dumps(config))
         cli.launch(target, home, args)
-    assert len(launched) == 3
+    assert len(launched) == 4
     assert all(row["max_children"] == 6 and row["args"][-4:] == args.stage_args[1:] for row in launched)
 
 
@@ -293,7 +293,7 @@ def test_claim_lite_cli_help_distinguishes_the_stages_and_triage_key(tmp_path, c
     from pytest import raises
 
     parser = cli.stage_parser("review")
-    for stage, terms in (("lite", ("opt-in claims", "legacy consolidation", "fresh claim workers")),
+    for stage, terms in (("lite", ("default PR claim verification", "verify: false", "legacy consolidation", "fresh claim workers")),
                          ("verify-pr", ("full-tier claim verification", "legacy cluster verification"))):
         with raises(SystemExit, match="0"):
             parser.parse_args([stage, "--help"])

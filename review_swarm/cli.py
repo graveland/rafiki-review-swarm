@@ -77,7 +77,8 @@ def add_stage_parsers(sub):
         sp.add_argument("--timeout", type=int, default=1800, help="per-child seconds")
         sp.add_argument("--parallel", type=int, default=stages.FIND_CAP, help="workers in flight at once")
 
-    lite_help = "stage: shared gather, forked panel with independent control, then opt-in claims or legacy consolidation"
+    lite_help = ("stage: shared gather and panel, then default PR claim verification; "
+                 "verify: false selects legacy consolidation")
     lt = sub.add_parser("lite", help=lite_help, description=lite_help)
     lt.add_argument("run")
     lt.add_argument("--focus", type=lambda v: [x.strip() for x in v.split(",") if x.strip()],

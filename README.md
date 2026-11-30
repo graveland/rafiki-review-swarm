@@ -220,13 +220,14 @@ be forked to: it reviews the whole change independently, every lens on its
 checklist, and is the control against what the gatherer never read. Forked
 cells count as one evidence source, not independent corroboration.
 
-For PRs with `"verify": {}` at the top level or inside `lite` in `pr.json`,
-`lite` merges the pooled rows into canonical claims and dispatches fresh checks
-without forking the gatherer. No separate `verify-pr` step is needed. The report
-leads with verified **real S1+S2 claims** with their attribution split, not the severity
-raised by the panel, and preserves the original member rows and verdict evidence. `unproven`
-means there is not enough verified evidence, not that the claim is false.
-Design and PRs without the opt-in still use `lite.consolidate`. Seats come from
+For PRs, `lite` merges pooled rows into canonical claims and dispatches fresh
+checks by default, without forking the gatherer. No separate `verify-pr` step is
+needed. Set `"verify": false` inside `lite` or at the top level of `pr.json` to
+use the legacy `lite.consolidate` path instead. Design runs always use the legacy
+consolidator, and delta runs stay on the full legacy path. The report leads with
+verified **real S1+S2 claims** and their attribution split, not the panel's raised
+severity, and preserves original member rows and verdict evidence. `unproven`
+means there is not enough verified evidence, not that the claim is false. Seats come from
 `lite` in `pr.json`; `launch` grants `--max-children` of `--parallel` plus the
 panel size plus one unless you pass it. See [PR verification policy](docs/home-and-projects.md#pr-verification-policy)
 for options, defaults, triage and grading keys.

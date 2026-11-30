@@ -40,7 +40,7 @@ def _matches(pattern, value):
 
 
 def verify_config(prd, tier, mode):
-    """Overlay independently validated opt-in blocks for the selected tier."""
+    """Resolve tier defaults and independently validate verification overrides."""
     if mode in ("design", "delta"):
         return None
     sections = [("verify", prd)]
@@ -50,14 +50,19 @@ def verify_config(prd, tier, mode):
     cfg = {"per_claim": 1 if tier == "lite" else 2,
            "escalate": ["S1"] if tier == "lite" else [], "escalate_to": 2,
            "compare_base": True, "cross_family": True}
-    enabled = False
+    enabled = tier == "lite" and mode == "pr" and isinstance(tier_section, dict)
+    defaults = {**cfg, "escalate": cfg["escalate"].copy()}
     for label, section in sections:
         if "verify" not in section:
             continue
-        enabled = True
         block = section["verify"]
+        if block is False:
+            enabled = False
+            cfg = {**defaults, "escalate": defaults["escalate"].copy()}
+            continue
         if not isinstance(block, dict):
-            raise ValueError(f"{label} must be an object")
+            raise ValueError(f"{label} must be an object or false")
+        enabled = True
         for key, value in block.items():
             path = f"{label}.{key}"
             if key not in cfg:

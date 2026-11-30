@@ -24,7 +24,29 @@ def test_delta_stays_on_legacy_path(tier, block):
     assert pc.verify_config({tier: {"verify": block}}, tier, "delta") is None
 
 
-def test_config_is_opt_in_and_overlaid_fieldwise():
+def test_lite_defaults_are_enabled_only_for_pr_with_a_lite_section():
+    defaults = {"per_claim": 1, "escalate": ["S1"], "escalate_to": 2,
+                "compare_base": True, "cross_family": True}
+    assert pc.verify_config({"lite": {}}, "lite", "pr") == defaults
+    assert pc.verify_config({}, "lite", "pr") is None
+    assert pc.verify_config({"lite": {}}, "full", "pr") is None
+    assert pc.verify_config({"lite": {}}, "lite", "design") is None
+    assert pc.verify_config({"lite": {}}, "lite", "delta") is None
+    pc.verify_config({"lite": {}}, "lite", "pr")["escalate"].clear()
+    assert pc.verify_config({"lite": {}}, "lite", "pr") == defaults
+
+
+def test_false_disables_and_tier_override_can_reenable_from_defaults():
+    assert pc.verify_config({"lite": {}, "verify": False}, "lite", "pr") is None
+    assert pc.verify_config({"lite": {"verify": False}}, "lite", "pr") is None
+    assert pc.verify_config({"verify": {"per_claim": 4}, "lite": {"verify": False}}, "lite", "pr") is None
+    assert pc.verify_config({"verify": False, "lite": {"verify": {}}}, "lite", "pr")["per_claim"] == 1
+    assert pc.verify_config({"verify": False, "full": {"verify": {}}}, "full", "pr")["per_claim"] == 2
+    assert pc.verify_config({"verify": {}, "lite": {"verify": False}}, "full", "pr")["per_claim"] == 2
+    assert pc.verify_config({"verify": False}, "full", "pr") is None
+
+
+def test_config_overlays_tier_values_fieldwise():
     assert pc.verify_config({"full": {"verify": {}}}, "lite", "pr") is None
     assert pc.verify_config({"verify": None}, "full", "design") is None
     prd = {"verify": {"per_claim": 4, "escalate": ["S1", "S3"], "cross_family": False},
@@ -39,7 +61,7 @@ def test_config_is_opt_in_and_overlaid_fieldwise():
     assert pc.verify_config(lite, "lite", "pr")["escalate"] == ["S1"]
 
 
-@pytest.mark.parametrize("block,key", [(None, "verify"), ([], "verify"), ({"extra": 1}, "extra"),
+@pytest.mark.parametrize("block,key", [(None, "verify"), (True, "verify"), ([], "verify"), ({"extra": 1}, "extra"),
     ({"per_claim": 0}, "per_claim"), ({"per_claim": True}, "per_claim"),
     ({"per_claim": 1.2}, "per_claim"), ({"escalate_to": -1}, "escalate_to"),
     ({"escalate_to": False}, "escalate_to"), ({"compare_base": 0}, "compare_base"),

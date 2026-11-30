@@ -8,8 +8,8 @@ focus (`general`, the whole-change panel task, plus every lens the run
 resolves), so the pack is paid for once and every cell pays roughly its own
 answer turns. A claude-kind seat cannot be forked to: it gets one independent
 cell over the whole change with every focus on its checklist, and is the
-panel's control against what the pack never read. Opted-in PRs use fresh claim
-merge and verification children; design and legacy PRs use a consolidator.
+panel's control against what the pack never read. PRs use fresh claim merge and
+verification by default; design and explicitly disabled PRs use a consolidator.
 
 Completed lite runs use the full pipeline's layout for `pr_report` and
 `compare-pr`: packet/ (intent, diff, threads, lenses, manifest),
