@@ -163,6 +163,8 @@ def test_full_groups_across_files_and_round_trips(tmp_path, fake_rafiki, monkeyp
             assert "The same consequence on base cannot establish reachability on head" in prompt
             assert "the PR adds no code on that path intended to prevent it" in prompt
             assert 'in `added_guard`, quote the added safeguard' in prompt
+            assert 'This is usually S2 or S3; use S1 only when' in prompt
+            assert 'already possible on base does not justify S1' not in prompt
 
 
 def test_partially_malformed_merge_keeps_all_occurrences_without_retry(tmp_path, fake_rafiki, monkeypatch):

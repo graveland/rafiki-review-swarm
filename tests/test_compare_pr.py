@@ -588,6 +588,19 @@ def test_legacy_lite_pre_existing_gold_does_not_boost_confirmed_precision(tmp_pa
     assert row["precision"] == 0 and row["gold_matched"] == [] and row["gold_real"] == 0
 
 
+def test_legacy_lite_incomplete_gold_counts_as_positive(tmp_path):
+    gold = [dict(gold_entry("safeguard gap"), expected_verdict="incomplete", base="bbbbbbbb")]
+    home = make_home(tmp_path, gold)
+    run_id = "20260101-000001"
+    rdir = make_run(home, run_id, verdicts=verdict_rows([
+        ("pkg/a.go:3", "confirmed", [member("pkg/a.go", 100, "confirmed")]),
+    ]))
+    (rdir / "verify" / "01" / "state.json").write_text('{"stage":"lite","review":"01"}')
+    row = one_row(home, run_id)
+    assert row["format"] == "legacy" and row["gold_real"] == 1
+    assert row["gold_matched"] == ["safeguard gap"] and row["precision"] == row["recall"] == 1
+
+
 def test_location_only_and_conflicting_members_do_not_establish_claim_identity(tmp_path):
     home = make_home(tmp_path, [gold_entry("alpha", titles=("Exact alpha",)),
                                 gold_entry("beta", grade="wrong", titles=("Exact beta",),

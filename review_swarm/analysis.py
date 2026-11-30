@@ -1126,7 +1126,8 @@ def compare_pr(home, runs) -> list[dict]:
             rows.append({**shared, "config": config_label(manifest or {}, vst),
                          **claim_comparison(attempt, vrows, raw, gold, records)})
             continue
-        positive_gold = [e for e in gold if "expected_verdict" not in e or expected_verdict(e) == "introduced"]
+        positive_gold = [e for e in gold if "expected_verdict" not in e
+                         or expected_verdict(e) in pr_claims.PR_VERDICTS]
         real = [e for e in positive_gold if str(e.get("grade") or "") in REAL_GRADES]
         real_slugs = {str(e.get("bug")) for e in real}
         grades = grades_by_issue(rdir)
