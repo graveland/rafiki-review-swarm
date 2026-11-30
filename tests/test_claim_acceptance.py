@@ -68,7 +68,7 @@ def calibration(tmp_path, fake_rafiki, monkeypatch):
         cid = f"C{len(blocks) + 1:02d}"
         cases[case] = [cid]
         finding = cand(f"F-{case}", f"Case {case}", line=len(blocks) + 1)
-        blocks.append((expected, "S2" if expected in ("introduced", "pre-existing") else "none", [finding] * 2))
+        blocks.append((expected, "S2" if expected in ("introduced", "incomplete", "pre-existing") else "none", [finding] * 2))
         if stratum == "S1":
             rationale[case] = f"R{count + 1:06d} shows the idle counter advances twice, causing a stall."
             ordinal_map.update({str(n): [cid] for n in ordinals})
@@ -88,7 +88,7 @@ def calibration(tmp_path, fake_rafiki, monkeypatch):
             return {"claims": groups}
         cid = key.split("-")[1].upper()
         verdict, severity, _ = blocks[int(cid[1:]) - 1]
-        return vote(cid, verdict, severity)
+        return vote(cid, verdict, severity, added_guard="tree/src/foo.go:10 new guard misses this case")
 
     respond(fake_rafiki, monkeypatch, replies)
 
@@ -217,7 +217,7 @@ def test_split_negative_counts_any_introduced_part_even_when_ambiguous(calibrati
     write_json(alignment, doc)
     assert run_cli(calibration) == 1
     text = capsys.readouterr().out
-    assert "4. FAIL" in text and "false introductions: ['S2-48']" in text and "ambiguous, split" in text
+    assert "4. FAIL" in text and "false positive classifications: ['S2-48']" in text and "ambiguous, split" in text
 
 
 def test_compression_also_caps_distinct_s1_claims_with_full_ordinal_coverage(calibration, capsys):
@@ -348,7 +348,7 @@ def test_first_s1_requires_escalation_even_without_recorded_slot_two(calibration
     text = capsys.readouterr().out
     assert f"{cid}: UNMEASURED (missing required slots: 1)" in text
     assert "2. UNMEASURED:" in text and "3. UNMEASURED:" in text and "5. PASS:" in text
-    assert "Observed introduced S1 votes" in text and f"{cid}/slot 1" in text
+    assert "Observed introduced or incomplete S1 votes" in text and f"{cid}/slot 1" in text
 
 
 def test_published_votes_do_not_depend_on_raw_or_job_artifacts(calibration):
@@ -449,3 +449,43 @@ def test_raw_coverage_preserves_user_row_id_in_wrapped_layout(tmp_path, layout):
             acceptance.verify_coverage(tmp_path, vdir, {"review": "01"}, raw)
     else:
         acceptance.verify_coverage(tmp_path, vdir, {"review": "01"}, raw)
+
+
+@pytest.mark.parametrize("case,verdict", [("B", "introduced"), ("F", "incomplete"),
+                                          ("S2-35", "incomplete")])
+def test_pr_positive_cases_accept_introduced_or_incomplete(calibration, capsys, case, verdict):
+    _, _, _, _, blocks, doc, save = calibration
+    set_label(blocks, doc["cases"][case][0], verdict, "S2")
+    save()
+    assert run_cli(calibration) == 0
+    assert capsys.readouterr().out.count(". PASS:") == 5
+
+
+@pytest.mark.parametrize("case", ["A", "C", "G"])
+@pytest.mark.parametrize("verdict", ["introduced", "incomplete", "pre-existing"])
+def test_s1_negative_cases_reject_positive_and_preexisting(calibration, capsys, case, verdict):
+    _, _, _, _, blocks, doc, save = calibration
+    set_label(blocks, doc["cases"][case][0], verdict, "S2")
+    save()
+    assert run_cli(calibration) == 1
+    assert "2. FAIL:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("case", ["S2-30", "S2-48", "S2-82", "S2-85"])
+@pytest.mark.parametrize("verdict", ["introduced", "incomplete", "pre-existing"])
+def test_s2_negative_cases_reject_positive_and_preexisting(calibration, capsys, case, verdict):
+    _, _, _, _, blocks, doc, save = calibration
+    set_label(blocks, doc["cases"][case][0], verdict, "S2")
+    save()
+    assert run_cli(calibration) == 1
+    text = capsys.readouterr().out
+    assert "4. FAIL:" in text and case in text.split("false positive classifications:", 1)[1].split(";", 1)[0]
+
+
+def test_incomplete_at_s1_blocks_even_outside_calibration_cases(calibration, capsys):
+    _, _, _, _, blocks, doc, save = calibration
+    set_label(blocks, doc["cases"]["S2-91"][0], "incomplete", "S1")
+    save()
+    assert run_cli(calibration) == 1
+    text = capsys.readouterr().out
+    assert "3. FAIL:" in text and "introduced or incomplete S1" in text

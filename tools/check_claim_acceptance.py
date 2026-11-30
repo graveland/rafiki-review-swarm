@@ -21,7 +21,7 @@ BASE = "2a8365eb9f11cd73cc831be4b94d8eaeb39ab2bd"
 # Case order, expected classification, and reference report ordinals.
 REFERENCE = {
     "A": ("not-real", (1,)),
-    "B": ("introduced", (2, 3, 5, 6, 7, 8, 9, 10)),
+    "B": ("incomplete", (2, 3, 5, 6, 7, 8, 9, 10)),
     "C": ("not-real", (4,)),
     "D": ("pre-existing", (11, 12, 13, 14, 15)),
     "E": ("pre-existing", (16,)),
@@ -213,7 +213,7 @@ def recorded_verdict(row, cfg, path):
     valid = [vote for slot, vote in votes.items() if slot <= required]
     missing = required - len(valid)
     observed_s1 = [slot for slot, vote in votes.items()
-                   if (vote["verdict"], vote["severity"]) == ("introduced", "S1")]
+                   if vote["verdict"] in {"introduced", "incomplete"} and vote["severity"] == "S1"]
     outcome = (row["verdict"], row["severity"])
     if missing:
         return None, missing, observed_s1
@@ -256,7 +256,8 @@ def check(baseline, run, gold_path, alignment_path):
         verdicts = [outcome[0] if outcome else None for outcome in outcomes]
         ambiguous = bool(overmerges.intersection(ids))
         incomplete = None in verdicts
-        accepted = {expected, "unproven"} if case in {"A", "C", "G"} else {expected}
+        accepted = ({"not-real", "unproven"} if case in {"A", "C", "G"} else
+                    {"introduced", "incomplete"} if expected in {"introduced", "incomplete"} else {expected})
         wrong = not ids or ambiguous or any(v is not None and v not in accepted for v in verdicts)
         correct = not wrong and not incomplete
         tags = (["missing"] if not ids else []) + (["ambiguous"] if ambiguous else []) + (
@@ -274,9 +275,10 @@ def check(baseline, run, gold_path, alignment_path):
             # A split with a measured wrong part cannot become correct by filling its gaps.
             possible_s2 += not wrong
             incomplete_s2 |= incomplete
-            if expected == "not-real" and "introduced" in verdicts:
+            if expected == "not-real" and any(v in {"introduced", "incomplete", "pre-existing"} for v in verdicts):
                 false_introductions.append(case)
-    introduced_s1 = [cid for cid, (v, _, _) in ballots.items() if v == ("introduced", "S1")]
+    introduced_s1 = [cid for cid, (v, _, _) in ballots.items()
+                     if v and v[0] in {"introduced", "incomplete"} and v[1] == "S1"]
     raw_s1 = [f"{cid}/slot {slot}" for cid, (_, _, slots) in ballots.items() for slot in slots]
     s1_claims = {cid for ids in ordinals.values() for cid in ids}
     missing = [n for n, ids in ordinals.items() if not ids]
@@ -284,10 +286,10 @@ def check(baseline, run, gold_path, alignment_path):
     print(f"Baseline: {baseline_raw} raw candidates / {baseline_members} distinct legacy members")
     print(f"Fresh: {len(raw)} raw rows / {len(rows)} distinct claims; compression {ratio}; "
           f"{23 - len(missing)}/23 historical S1 ordinals in {len(s1_claims)} distinct claims; missing {missing}")
-    print(f"S1 case labels: {s1_correct}/7; introduced S1 across all claims: {introduced_s1}")
+    print(f"S1 case labels: {s1_correct}/7; introduced or incomplete S1 across all claims: {introduced_s1}")
     if raw_s1:
-        print(f"Observed introduced S1 votes (including incomplete/contested ballots): {raw_s1}")
-    print(f"S2 exact: {s2_correct}/11; false introductions: {false_introductions}; overmerges: {sorted(overmerges)}")
+        print(f"Observed introduced or incomplete S1 votes (including partial or contested ballots): {raw_s1}")
+    print(f"S2 exact: {s2_correct}/11; false positive classifications: {false_introductions}; overmerges: {sorted(overmerges)}")
     for cid, (outcome, missing_slots, _) in ballots.items():
         if cid not in claims_to_bugs:
             verdict = outcome[0] if outcome else "UNMEASURED"
@@ -313,7 +315,7 @@ def check(baseline, run, gold_path, alignment_path):
         ("compression not accepted", ratio is not None and ratio >= 2 and not missing
          and len(s1_claims) <= 10),
         ("S1 classification blocker", False if wrong_s1 else None if incomplete_s1 else True),
-        ("introduced S1 blocker", False if introduced_s1 else
+        ("introduced or incomplete S1 blocker", False if introduced_s1 else
          None if any(v is None for v, _, _ in ballots.values()) else True),
         ("S2 classification tuning", False if false_introductions or possible_s2 < 8 else
          None if incomplete_s2 else True),
