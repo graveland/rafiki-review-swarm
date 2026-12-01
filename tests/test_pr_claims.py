@@ -114,6 +114,23 @@ def test_snapshot_and_merge_use_occurrences_not_legacy_ids_or_locations():
     assert pc.merge_claims(rows, {"claims": list(reversed(doc["claims"]))})[0] == claims
 
 
+def test_merge_derives_category_from_all_raising_lenses():
+    lenses = {"simplify": {"category": "quality"}, "correctness": {"category": "defect"}}
+    rows = pc.snapshot_rows([
+        row(lens="simplify", category="defect"),
+        row(lens="simplify"),
+        row(lens="correctness", category="quality"),
+        row(concern="simplify"),
+        row(category="quality"),
+    ], [])
+    claims, _ = pc.merge_claims(rows, {"claims": [
+        group("R000001", category="defect"),
+        group("R000002", "R000003", id="C78", category="quality"),
+    ]}, lenses=lenses)
+    assert [c["category"] for c in claims] == ["quality", "defect", "quality", "defect"]
+    assert [c["fallback"] for c in claims] == [False, False, True, True]
+
+
 def test_bucket_order_uses_legacy_id_before_row_id():
     rows = pc.snapshot_rows([row(id="z"), row(id="a"), row(id="a")], [])
     assert pc.file_buckets(rows, payload=lambda r: r["candidate"])[0]["rows"] == [rows[1], rows[2], rows[0]]
@@ -167,7 +184,7 @@ def test_invalid_or_absent_merge_falls_back_with_friction(doc):
     claims, notes = pc.merge_claims(rows, doc)
     assert_bijection(rows, claims)
     assert claims == [group("R000001", id="C01", title="Not supplied", mechanism="Not supplied",
-                            consequence="Not supplied", fallback=True)]
+                            consequence="Not supplied", fallback=True, category="defect")]
     assert notes and "R000001" in notes[0]
 
 
@@ -336,6 +353,8 @@ def persist(vdir, merge, verdicts):
 def disk_fixture(count=3):
     rows = pc.snapshot_rows([row()] * count, [])
     claims, notes = pc.merge_claims(rows, {"claims": [group("R000001")] if count else []})
+    for claim in claims:
+        del claim["category"]
     merge = {"format": "claim-v1", "rows": rows, "claims": claims, "notes": notes}
     # Construct the writer schema independently; merge-only fallback is not persisted here.
     verdicts = [{"format": "claim-v1", "id": c["id"], "title": c["title"],

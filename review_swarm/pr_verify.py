@@ -1414,7 +1414,7 @@ def merge_prompt_fits(task, window):
     return type(window) is not int or window <= 0 or 5 * len(task.encode("utf-8")) <= 4 * window
 
 
-def merge_attempt(driver, rows, projected, *, base):
+def merge_attempt(driver, rows, projected, *, base, lenses):
     canonical, notes = [], []
     if rows:
         task = claim_render("task-pr-claim-merge.md", buckets=prompt_json(pr_claims.file_buckets(projected)))
@@ -1432,7 +1432,7 @@ def merge_attempt(driver, rows, projected, *, base):
             job = driver.jobs[key]
             doc = job.get("vote")
             if isinstance(doc, dict) and isinstance(doc.get("claims"), list):
-                canonical, notes = pr_claims.merge_claims(merge_rows, doc)
+                canonical, notes = pr_claims.merge_claims(merge_rows, doc, lenses=lenses)
                 if any(not claim["fallback"] for claim in canonical):
                     break
                 reason = "no valid groups"
@@ -1751,7 +1751,7 @@ def run_claim_attempt(rk, rdir, run, radir, *, tier, cfg, seats, delivery_of, pa
             return provenance(row["candidate"], seat)
 
         project, location = anonymous_projection(rdir, tree, base)
-        canonical = merge_attempt(driver, rows, [project(r) for r in rows], base=base)
+        canonical = merge_attempt(driver, rows, [project(r) for r in rows], base=base, lenses=lenses)
         votes = run_ballots(driver, canonical, rows, project, location, base, lenses, pool,
                             delivery_of, source_families)
         check_stop()

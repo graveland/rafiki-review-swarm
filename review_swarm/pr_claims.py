@@ -131,7 +131,15 @@ def _singleton(row):
             "members": [row["row_id"]], "representative": row["row_id"], "fallback": True}
 
 
-def merge_claims(rows, doc):
+def claim_category(members, lenses):
+    """Only claims raised entirely by known quality lenses are quality claims."""
+    return "quality" if all(
+        lenses.get(str(row.get("lens") or row.get("concern") or ""), {}).get("category") == "quality"
+        for row in members
+    ) else "defect"
+
+
+def merge_claims(rows, doc, *, lenses=None):
     """Keep only sound membership groups and account for every remaining row."""
     by_id = {r["row_id"]: r for bucket in file_buckets(rows, payload=lambda row: row["candidate"])
              for r in bucket["rows"]}
@@ -178,7 +186,10 @@ def merge_claims(rows, doc):
             notes.append(f"{row_id}: {reason}; kept as singleton")
             claims.append(_singleton(row))
     claims.sort(key=lambda c: order[c["members"][0]])
-    return [dict(claim, id=f"C{i:02d}") for i, claim in enumerate(claims, 1)], notes
+    for i, claim in enumerate(claims, 1):
+        claim.update(id=f"C{i:02d}", category=claim_category(
+            (by_id[m]["candidate"] for m in claim["members"]), lenses or {}))
+    return claims, notes
 
 
 def claim_sources(members, delivery_of):
@@ -429,6 +440,10 @@ def load_claim_rows(vdir, *, reachability=False):
             value = verdict.get(key)
             _require(type(value) is type(canonical[key]) and value == canonical[key], where,
                      f"{claim_id} {key} does not match merge.json")
+        if "category" in canonical or "category" in verdict:
+            _require(canonical.get("category") in ("defect", "quality")
+                     and verdict.get("category") == canonical["category"], where,
+                     f"{claim_id} invalid category or category does not match merge.json")
         fallback = canonical["fallback"]
         if "fallback" in verdict:
             _require(verdict["fallback"] is fallback, where, f"{claim_id} fallback does not match merge.json")

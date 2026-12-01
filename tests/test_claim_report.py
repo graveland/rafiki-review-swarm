@@ -349,3 +349,54 @@ def test_claim_report_reads_fake_driver_output(tmp_path, fake_rafiki, monkeypatc
         assert detail in anonymous_details
     recovered = [json.loads(block) for block in re.findall(r"^```json\n(.*?)\n```$", appendix, re.M | re.S)]
     assert recovered == list(raw.values())
+
+
+def test_report_splits_real_quality_without_changing_older_runs(tmp_path, fake_rafiki, monkeypatch):
+    originals = [driver.cand("defect", "actual defect"),
+                 driver.cand("quality", "optional simplification", lens="simplify"),
+                 driver.cand("refuted", "refuted simplification", lens="simplify")]
+    _, rdir, run, project = driver.setup_case(tmp_path, fake_rafiki, originals)
+    lenses_path = rdir / "packet/lenses.json"
+    lenses = driver.read(lenses_path)
+    lenses["lenses"].append({"name": "simplify", "category": "quality", "prompt": "Prefer simple code."})
+    dump(lenses_path, lenses)
+
+    def reply(key, _):
+        if key == "merge":
+            return {"claims": [dict(driver.group(i, f"R{i:06d}"), title=row["title"])
+                               for i, row in enumerate(originals, 1)]}
+        claim = key.split("-")[1].upper()
+        return driver.vote(claim, verdict="not-real", severity="none") if claim == "C03" else driver.vote(claim)
+
+    driver.respond(fake_rafiki, monkeypatch, reply)
+    vdir, _ = driver.shared(fake_rafiki, rdir, run, project)
+    dump(rdir / "state.json", {"status": "done"})
+    merge = driver.read(vdir / "merge.json")
+    verdicts, _ = pr_claims.load_claim_rows(vdir)
+    assert [c["category"] for c in merge["claims"]] == ["defect", "quality", "quality"]
+    assert [v["category"] for v in verdicts] == ["defect", "quality", "quality"]
+
+    out = tmp_path / "report.md"
+    text = pr_report.write_report(rdir, out).read_text()
+    assert "**1 real S1+S2 claim** (1 introduced," in text
+    assert "1 real; 0 contested; 0 unproven; 1 not-real." in text
+    assert "actual defect" in section(text, "Real")
+    assert "optional simplification" not in section(text, "Real")
+    assert "optional simplification" in section(text, "Real quality")
+    assert text.index("</details>") < text.index("## Real quality") < text.index("## Checklist diagnostics")
+    triage = section(text, "Triage")
+    assert "| `verify/01/C01` | real | S2 |" in triage
+    assert "| `verify/01/C02`" not in triage
+    assert "| `verify/01/C03` | not-real | none |" in triage
+    assert "### R000002 (C02)" in section(text, "Appendix: raw rows")
+
+    for row in merge["claims"] + verdicts:
+        del row["category"]
+    dump(vdir / "merge.json", merge)
+    wrj(vdir / "verdicts.jsonl", verdicts)
+    legacy = pr_report.write_report(rdir, out).read_text()
+    assert "**2 real S1+S2 claims** (2 introduced," in legacy
+    assert "2 real; 0 contested; 0 unproven; 1 not-real." in legacy
+    assert "## Real quality" not in legacy
+    assert "optional simplification" in section(legacy, "Real")
+    assert "| `verify/01/C02` | real | S2 |" in section(legacy, "Triage")

@@ -922,9 +922,13 @@ def claim_report(rdir, run, vdir, vstate):
     sections = (("real", "Real"), ("contested", "Contested"), ("unproven", "Unproven"),
                 ("not-real", "Not real")) if v2 else CLAIM_SECTIONS
     by_verdict = {verdict: [] for verdict, _ in sections}
+    real_quality = []
     for row in sorted(rows, key=lambda r: (severity_rank(r["severity"]), r["file"], r["line"],
                                            pr_claims._claim_order(r), r["id"])):
-        by_verdict[row["verdict"]].append(row)
+        if v2 and row["verdict"] == "real" and row.get("category") == "quality":
+            real_quality.append(row)
+        else:
+            by_verdict[row["verdict"]].append(row)
     if v2:
         high = [r for r in by_verdict["real"] if r["severity"] in ("S1", "S2")]
         split = Counter(r["attribution"] for r in high)
@@ -963,6 +967,10 @@ def claim_report(rdir, run, vdir, vstate):
             lines.append("")
         if v2 and verdict == "not-real":
             lines += ["</details>", ""]
+    if real_quality:
+        lines += ["## Real quality", ""]
+        for row in real_quality:
+            lines += canonical_claim_block(row, raw_by_id, ballots.get(row["id"], {}))
     lines += checklist_diagnostics(radir, vdir)
     if mode == "design":
         lines += questions_section(read_jsonl(radir / "questions.jsonl", "questions") if radir else [])
