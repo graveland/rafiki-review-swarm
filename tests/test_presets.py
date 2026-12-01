@@ -50,7 +50,7 @@ def test_claim_seat_policy_and_prompt(filename, name, kind, model, prompt):
         assert spec["context_files"] is False
     else:
         assert not set(CLAUDE_FORBIDDEN) & spec.keys()
-    assert spec["max_cost"] == 5
+    assert spec["max_cost"] == 30
     assert spec["max_depth"] == spec["max_children"] == 0
     assert spec["append_system_prompt"] == "\n\n".join(
         (PROMPTS / name).read_text().strip() for name in ("seat-common.md", prompt)

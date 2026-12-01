@@ -15,7 +15,7 @@
   ],
   "context_files": false,
   "append_system_prompt": "{{seat-common.md}}\n\n{{seat-claim-verifier.md}}",
-  "max_cost": 5,
+  "max_cost": 30,
   "max_depth": 0,
   "max_children": 0
 }

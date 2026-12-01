@@ -4,7 +4,7 @@
   "kind": "claude",
   "model": "anthropic/claude-fable-5-2",
   "append_system_prompt": "{{seat-common.md}}\n\n{{seat-pr-panel.md}}",
-  "max_cost": 20,
+  "max_cost": 100,
   "max_depth": 0,
   "max_children": 0
 }

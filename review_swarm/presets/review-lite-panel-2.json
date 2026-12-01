@@ -15,7 +15,7 @@
   ],
   "context_files": false,
   "append_system_prompt": "{{seat-common.md}}\n\n{{seat-pr-panel.md}}",
-  "max_cost": 10,
+  "max_cost": 60,
   "max_depth": 0,
   "max_children": 0
 }
