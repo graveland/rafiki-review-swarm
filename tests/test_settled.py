@@ -27,7 +27,7 @@ def test_idle_child_without_a_transcript_is_not_settled():
     assert settled(_NoTranscript("idle"), "c_1") is None
 
 
-@pytest.mark.parametrize("status,age", [("exited", 0), ("idle", 120)])
+@pytest.mark.parametrize("status,age", [("exited", 0), ("failed", 0), ("idle", 120)])
 def test_finished_child_without_a_transcript_settles_empty(status, age):
     clock = {"spawned_at": time.time() - age}
     info, conv = settled(_NoTranscript(status), "c_1", clock, 60)

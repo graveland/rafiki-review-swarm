@@ -150,7 +150,9 @@ def settled(rk, cid, clock=None, timeout=None):
         clock["parked"] = False
     timed_out = clock is not None and timeout is not None and clock_expired(clock, timeout)
     status = info.get("status")
-    if status not in ("idle", "exited") and not timed_out:
+    # failed is terminal like exited: a child whose turn died of a provider
+    # or budget error never moves again, so waiting on it hangs the stage.
+    if status not in ("idle", "exited", "failed") and not timed_out:
         return None
     try:
         conv = rk.export(cid)
@@ -391,7 +393,7 @@ def collect_map(rk, rdir, adir, run, timeout):
         i = children[cid]["mapper"]
         cdir = adir / f"mapper-{i}"
         cdir.mkdir(exist_ok=True)
-        if conv is None and info.get("status") not in ("idle", "exited"):
+        if conv is None and info.get("status") not in ("idle", "exited", "failed"):
             print(f"mapper {i}: still {info.get('status')} at the timeout; re-run with --collect {adir.name}")
             continue
         m = child_metrics(info, conv, set((adir / "prefill.txt").read_text().split()))
